@@ -49,6 +49,21 @@ RUNTIME_ENV_SPEC: tuple[RuntimeEnvKey, ...] = (
         target="ALERT_GMAIL_APP_PASSWORD", sources=("ALERT_GMAIL_APP_PASSWORD", "LIVE_ALERT_GMAIL_APP_PASSWORD")
     ),
     RuntimeEnvKey(target="ALERT_GMAIL_TO", sources=("ALERT_GMAIL_TO",)),
+    RuntimeEnvKey(
+        target="ALERT_DISCORD_WEBHOOK_CRITICAL",
+        sources=("ALERT_DISCORD_WEBHOOK_CRITICAL", "QUANTOPS_SERVER_DISCORD_WEBHOOK_CRITICAL"),
+        optional=True,
+    ),
+    RuntimeEnvKey(
+        target="ALERT_DISCORD_WEBHOOK_OPS",
+        sources=("ALERT_DISCORD_WEBHOOK_OPS", "QUANTOPS_SERVER_DISCORD_WEBHOOK_OPS"),
+        optional=True,
+    ),
+    RuntimeEnvKey(
+        target="ALERT_DISCORD_WEBHOOK_API",
+        sources=("ALERT_DISCORD_WEBHOOK_API", "QUANTOPS_SERVER_DISCORD_WEBHOOK_API"),
+        optional=True,
+    ),
     RuntimeEnvKey(target="KIS_APP_KEY", sources=("KIS_APP_KEY",)),
     RuntimeEnvKey(target="KIS_APP_SECRET", sources=("KIS_APP_SECRET",)),
     RuntimeEnvKey(target="KIS_ACCOUNT_ID", sources=("KIS_ACCOUNT_ID", "KIS_ACCOUNT_NO")),

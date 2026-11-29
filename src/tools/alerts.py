@@ -252,9 +252,105 @@ def post_webhook_text(webhook_url: str, text: str) -> bool:
     """
     if not webhook_url:
         return False
-    resp = requests.post(webhook_url, json={"text": text}, timeout=10)
+    from src.tools.host_alert_contract import is_valid_discord_webhook_url
+
+    payload = {"content": text[:2000]} if is_valid_discord_webhook_url(webhook_url) else {"text": text}
+    resp = requests.post(webhook_url, json=payload, timeout=10)
     resp.raise_for_status()
     return True
+
+
+_OPS_ONLY_INCIDENT_KINDS: frozenset[str] = frozenset(
+    {"backup_failing", "krx_deferred_recreate", "vps_disk_watch"}
+)
+
+
+def discord_config_from_settings() -> Any:
+    """Build a ``DiscordConfig`` from current kca alert settings."""
+    from src.tools.host_alert_contract import DiscordConfig, is_valid_discord_webhook_url
+
+    legacy_discord = settings.ALERT_WEBHOOK_URL if is_valid_discord_webhook_url(settings.ALERT_WEBHOOK_URL) else ""
+    critical = settings.ALERT_DISCORD_WEBHOOK_CRITICAL or legacy_discord
+    ops = settings.ALERT_DISCORD_WEBHOOK_OPS or critical
+    api = settings.ALERT_DISCORD_WEBHOOK_API or ops
+    return DiscordConfig(critical_url=critical, ops_url=ops, api_url=api)
+
+
+def has_discord_webhooks_configured() -> bool:
+    """Return True when at least one Discord webhook URL is configured."""
+    cfg = discord_config_from_settings()
+    return bool(cfg.critical_url or cfg.ops_url or cfg.api_url)
+
+
+def dispatch_incident_card(
+    kind: Any,
+    *,
+    resolved: bool = False,
+    auto_action: str | None = None,
+    cause_hint: str = "",
+    now: datetime | None = None,
+    discord_fallback_due: bool = False,
+) -> dict[str, bool]:
+    """Route a kca IncidentKind via ``host_alert_contract`` (Discord-main + Gmail P0-only).
+
+    Falls back to ``dispatch_page`` when no Discord webhook is configured yet.
+    """
+    from src.tools.alert_policy import INCIDENT_TEXTS, format_page, format_resolved
+    from src.tools.host_alert_contract import (
+        AlertCard,
+        GmailConfig,
+        classify_tier,
+        dispatch_alert,
+    )
+
+    at = now if now is not None else datetime.now(ALERT_DAY_TZ)
+    if not has_discord_webhooks_configured():
+        subject, body = format_resolved(kind, at=at) if resolved else format_page(kind, auto_action=auto_action)
+        return dispatch_page(subject, body)
+
+    text = INCIDENT_TEXTS[kind]
+    tier = classify_tier(
+        "kca",
+        kind.value,
+        resolved=resolved,
+        ops_only=(kind.value in _OPS_ONLY_INCIDENT_KINDS),
+    )
+    card = AlertCard(
+        project="kca",
+        summary=text.summary,
+        tier=tier,
+        situation=text.what,
+        auto_action=auto_action or text.auto_action,
+        operator_action=text.action,
+        cause_hint=cause_hint,
+        occurred_at=at,
+        resolved=resolved,
+    )
+    secrets = _alert_secret_values()
+    result = dispatch_alert(
+        card,
+        discord=discord_config_from_settings(),
+        gmail=GmailConfig(
+            user=settings.ALERT_GMAIL_USER,
+            app_password=settings.ALERT_GMAIL_APP_PASSWORD,
+            to_addr=settings.ALERT_GMAIL_TO,
+        ),
+        discord_fallback_due=discord_fallback_due,
+        secret_values=secrets,
+    )
+    outcomes = {"webhook": result.discord.ok, "email": result.gmail.ok}
+    if result.any_delivered:
+        logger.info(
+            "[SYS] stage=alert_delivery status=SENT kind=%s tier=%s webhook=%s email=%s",
+            kind.value,
+            tier.value,
+            result.discord.ok,
+            result.gmail.ok,
+        )
+    else:
+        subject, body = format_resolved(kind, at=at) if resolved else format_page(kind, auto_action=auto_action)
+        _persist_undelivered(redact_secrets(subject, secrets), redact_secrets(body, secrets), kind="page")
+    return outcomes
 
 
 def send_email(*, gmail_user: str, gmail_app_password: str, to_addr: str, subject: str, body: str) -> bool:

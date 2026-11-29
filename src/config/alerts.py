@@ -16,6 +16,9 @@ class AlertSettings(EnvSettings):
     """실패 알림 웹훅/이메일 자격증명."""
 
     ALERT_WEBHOOK_URL: str = Field(default="")
+    ALERT_DISCORD_WEBHOOK_CRITICAL: str = Field(default="")
+    ALERT_DISCORD_WEBHOOK_OPS: str = Field(default="")
+    ALERT_DISCORD_WEBHOOK_API: str = Field(default="")
     ALERT_GMAIL_USER: str = Field(default="")
     ALERT_GMAIL_APP_PASSWORD: str = Field(default="")
     ALERT_GMAIL_TO: str = Field(default="")

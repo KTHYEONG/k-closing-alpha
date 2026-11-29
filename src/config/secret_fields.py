@@ -35,6 +35,9 @@ SECRET_SETTING_FIELDS: tuple[str, ...] = (
     "KRX_OPENAPI_KEY",
     "ALERT_GMAIL_APP_PASSWORD",
     "ALERT_WEBHOOK_URL",
+    "ALERT_DISCORD_WEBHOOK_CRITICAL",
+    "ALERT_DISCORD_WEBHOOK_OPS",
+    "ALERT_DISCORD_WEBHOOK_API",
 )
 """Settings model fields whose values are credentials or credential-equivalent
 (a Slack/Discord webhook URL embeds its auth token; see OD-1 for KIS_ACCOUNT_ID)."""

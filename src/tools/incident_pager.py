@@ -216,8 +216,13 @@ class IncidentPager:
             logger.warning("[SYS] stage=alert status=LEDGER_FAILED op=page kind=%s reason=%s", kind.value, type(exc).__name__)
             decision = PageDecision.SENT
         if decision is PageDecision.SENT:
-            subject, body = format_page(kind, auto_action=auto_action)
-            results = self._send(subject, body)
+            if self._send is _default_send:
+                from src.tools.alerts import dispatch_incident_card
+
+                results = dispatch_incident_card(kind, resolved=False, auto_action=auto_action, now=now)
+            else:
+                subject, body = format_page(kind, auto_action=auto_action)
+                results = self._send(subject, body)
             logger.warning(
                 "[SYS] stage=alert status=PAGED kind=%s source=%s delivered=%s", kind.value, source, any(results.values())
             )
@@ -245,8 +250,13 @@ class IncidentPager:
             logger.warning("[SYS] stage=alert status=LEDGER_FAILED op=resolve reason=%s", type(exc).__name__)
             return ()
         for kind in resolved:
-            subject, body = format_resolved(kind, at=now)
-            self._send(subject, body)
+            if self._send is _default_send:
+                from src.tools.alerts import dispatch_incident_card
+
+                dispatch_incident_card(kind, resolved=True, now=now)
+            else:
+                subject, body = format_resolved(kind, at=now)
+                self._send(subject, body)
             logger.info("[SYS] stage=alert status=RESOLVED kind=%s", kind.value)
         return resolved
 
