@@ -216,6 +216,7 @@ class IncidentPager:
             logger.warning("[SYS] stage=alert status=LEDGER_FAILED op=page kind=%s reason=%s", kind.value, type(exc).__name__)
             decision = PageDecision.SENT
         if decision is PageDecision.SENT:
+            results: Mapping[str, bool]
             if self._send is _default_send:
                 from src.tools.alerts import dispatch_incident_card
 
