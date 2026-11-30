@@ -479,3 +479,18 @@ def test_market_context_bounds_reject_invalid_values(overrides: dict[str, object
     """Index codes, program markets, page budget and the 15:30-15:40 deadline window are enforced."""
     with pytest.raises(ValueError, match="COLLECTION_MARKET_CONTEXT"):
         CollectionSettings(_env_file=None, **overrides)
+
+
+def test_sector_minute_defaults_and_bounds() -> None:
+    """Sector minute lookback stays within the measured vendor retention; the deadline stays in the morning window."""
+    defaults = CollectionSettings(_env_file=None)
+    assert defaults.COLLECTION_SECTOR_MINUTE_LOOKBACK_DAYS == 90
+    assert defaults.COLLECTION_SECTOR_MINUTE_DEADLINE_HHMMSS == "075500"
+    for overrides in (
+        {"COLLECTION_SECTOR_MINUTE_LOOKBACK_DAYS": 0},
+        {"COLLECTION_SECTOR_MINUTE_LOOKBACK_DAYS": 151},
+        {"COLLECTION_SECTOR_MINUTE_DEADLINE_HHMMSS": "080000"},
+        {"COLLECTION_SECTOR_MINUTE_DEADLINE_HHMMSS": "075560"},
+    ):
+        with pytest.raises(ValueError, match=r"COLLECTION_SECTOR_MINUTE|sector minute"):
+            CollectionSettings(_env_file=None, **overrides)

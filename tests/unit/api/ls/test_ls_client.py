@@ -1501,3 +1501,40 @@ def test_ls_expected_index_returns_vendor_body_unchanged(monkeypatch: pytest.Mon
     body = {"rsp_cd": "00000", "t1485OutBlock1": [{"chetime": "152000", "jisu": "734.96"}]}
     session = _capture_send(monkeypatch, body)
     assert asyncio.run(client.get_expected_index_path(session, "001", "close")) == body
+
+
+def test_ls_sector_codes_request_shape_and_name_collapse(monkeypatch: pytest.MonkeyPatch) -> None:
+    client = _ls_client()
+    body = {"rsp_cd": "00000", "t8424OutBlock": [{"hname": "대   형  주", "upcode": "002"}]}
+    session = _capture_send(monkeypatch, body)
+    codes = asyncio.run(client.get_sector_codes(session, "2"))
+    assert session.urls == [f"{client.base_url}/indtp/market-data"]
+    assert session.json_bodies[0] == {"t8424InBlock": {"gubun1": "2"}, "tr_cd": "t8424"}
+    assert codes == [{"upcode": "002", "hname": "대 형 주"}]
+
+
+def test_ls_sector_codes_non_ok_rsp_raises(monkeypatch: pytest.MonkeyPatch) -> None:
+    client = _ls_client()
+    session = _capture_send(monkeypatch, {"rsp_cd": "IGW00006", "t8424OutBlock": []})
+    with pytest.raises(RuntimeError, match="t8424"):
+        asyncio.run(client.get_sector_codes(session, "1"))
+
+
+def test_ls_sector_bars_request_shape(monkeypatch: pytest.MonkeyPatch) -> None:
+    client = _ls_client()
+    session = _capture_send(monkeypatch, {"rsp_cd": "00000", "t8409OutBlock1": []})
+    asyncio.run(client.get_sector_minute_bars(session, "001", "20260930"))
+    assert session.urls == [f"{client.base_url}/indtp/chart"]
+    block = session.json_bodies[0]["t8409InBlock"]
+    assert session.json_bodies[0]["tr_cd"] == "t8409"
+    assert block["shcode"] == "001"
+    assert block["edate"] == "20260930"
+    assert block["ncnt"] == 1
+    assert block["qrycnt"] == 500
+
+
+@pytest.mark.parametrize(("upcode", "trading_date"), [("01", "20260930"), ("00A", "20260930"), ("001", "2026-09-30")])
+def test_ls_sector_bars_rejects_bad_inputs(upcode: str, trading_date: str) -> None:
+    client = _ls_client()
+    with pytest.raises(ValueError, match=r"upcode must|trading_date must"):
+        asyncio.run(client.get_sector_minute_bars(object(), upcode, trading_date))

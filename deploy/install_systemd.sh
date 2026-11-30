@@ -31,6 +31,7 @@ systemctl --user enable --now \
   kca-research-roster.timer \
   kca-postclose-snapshot.timer \
   kca-market-context.timer \
+  kca-sector-minute.timer \
   kca-decision-extras.timer \
   kca-tape-sweep.timer \
   kca-price-ingest.timer \

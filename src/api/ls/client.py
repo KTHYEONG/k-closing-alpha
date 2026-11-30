@@ -27,6 +27,7 @@ logger = logging.getLogger(__name__)
 _YMD_RE = re.compile(r"^\d{8}$")
 _HHMMSS_RE = re.compile(r"^\d{6}$")
 _UPCODE_RE = re.compile(r"^[0-9]{3}$")
+_LS_OK_RSP_CD = "00000"
 
 LS_AUTH_REJECTED_RSP_CODES: frozenset[str] = AUTH_REJECTION_CODES["ls"]
 LS_THROTTLE_RSP_CODE: str = next(iter(RATE_LIMIT_RSP_CODES["ls"]))
@@ -570,5 +571,75 @@ class LsApiClient(SharedTokenClientMixin):
             upcode,
             {"t1485InBlock": {"upcode": upcode, "gubun": "1" if phase == "open" else "2"}},
             path="/indtp/market-data",
+        )
+        return body
+
+    async def get_sector_codes(self, session: aiohttp.ClientSession, market: Literal["1", "2"]) -> list[dict[str, str]]:
+        """Return the sector index codes (``upcode``, ``hname``) listed for one market side.
+
+        Args:
+            session: Open HTTP session.
+            market: ``1`` for the KOSPI side, ``2`` for the KOSDAQ side.
+
+        Returns:
+            One dict per sector; ``hname`` has its internal whitespace collapsed.
+
+        Raises:
+            RuntimeError: The vendor reply carries a non-``00000`` ``rsp_cd``.
+        """
+        body, _ = await self._post_tr(
+            session,
+            "t8424",
+            market,
+            {"t8424InBlock": {"gubun1": market}},
+            path="/indtp/market-data",
+        )
+        if str(body.get("rsp_cd", "")) != _LS_OK_RSP_CD:
+            raise RuntimeError(f"LS t8424 failed: rsp_cd={body.get('rsp_cd')}")
+        return [
+            {"upcode": str(item.get("upcode", "")), "hname": " ".join(str(item.get("hname", "")).split())}
+            for item in body.get("t8424OutBlock") or []
+        ]
+
+    async def get_sector_minute_bars(
+        self, session: aiohttp.ClientSession, upcode: str, trading_date: str
+    ) -> dict[str, Any]:
+        """Return the vendor t8409 sector 1-minute body whose last session is ``trading_date``.
+
+        Args:
+            session: Open HTTP session.
+            upcode: Three-digit sector index code.
+            trading_date: ``YYYYMMDD`` end date; the vendor returns that session plus the prior tail.
+
+        Returns:
+            The vendor body, unchanged.
+
+        Raises:
+            ValueError: ``upcode`` is not three ASCII digits, or ``trading_date`` is not ``YYYYMMDD``.
+        """
+        if not _UPCODE_RE.fullmatch(upcode):
+            raise ValueError("upcode must be three ASCII digits")
+        if not _YMD_RE.fullmatch(trading_date):
+            raise ValueError("trading_date must be YYYYMMDD")
+        body, _ = await self._post_tr(
+            session,
+            "t8409",
+            upcode,
+            {
+                "t8409InBlock": {
+                    "shcode": upcode,
+                    "ncnt": 1,
+                    "qrycnt": 500,
+                    "nday": "0",
+                    "sdate": "",
+                    "stime": "",
+                    "edate": trading_date,
+                    "etime": "",
+                    "cts_date": "",
+                    "cts_time": "",
+                    "comp_yn": "N",
+                }
+            },
+            path="/indtp/chart",
         )
         return body

@@ -39,6 +39,7 @@ def test_every_timer_file_uses_h_specifier_in_its_service() -> None:
         "kca-research-roster.service",
         "kca-postclose-snapshot.service",
         "kca-market-context.service",
+        "kca-sector-minute.service",
         "kca-decision-extras.service",
         "kca-extended-backfill.service",
         "kca-aftermarket-book.service",
@@ -1271,6 +1272,7 @@ def test_every_broker_unit_declares_its_admission_class() -> None:
         "kca-extended-backfill.service": "bulk",
         "kca-tape-sweep.service": "bulk",
         "kca-market-context.service": "standard",
+        "kca-sector-minute.service": "bulk",
     }
     for name, cls in expected.items():
         text = rendered_unit_text(root / name)

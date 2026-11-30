@@ -224,6 +224,8 @@ class CollectionSettings(EnvSettings):
     )
     COLLECTION_MARKET_CONTEXT_PROGRAM_MAX_PAGES: int = Field(default=8, gt=0, le=20)
     COLLECTION_MARKET_CONTEXT_DEADLINE_HHMMSS: str = Field(default="153930", pattern=r"^\d{6}$")
+    COLLECTION_SECTOR_MINUTE_LOOKBACK_DAYS: int = Field(default=90, gt=0, le=150)
+    COLLECTION_SECTOR_MINUTE_DEADLINE_HHMMSS: str = Field(default="075500", pattern=r"^\d{6}$")
 
     @field_validator("COLLECTION_RESEARCH_SLOTS", "COLLECTION_AUCTION_HANDOFF_SLOTS", "COLLECTION_ALTDATA_EXTRA_SLOTS", "COLLECTION_BACKFILL_SLOTS", "COLLECTION_AFTERMARKET_BOOK_SLOTS", "COLLECTION_PREMARKET_BOOK_SLOTS", mode="before")
     @classmethod
@@ -397,6 +399,15 @@ class CollectionSettings(EnvSettings):
     def _check_market_context_deadline(cls, v: str) -> str:
         if not ("153000" <= v < "154000") or int(v[2:4]) > 59 or int(v[4:6]) > 59:
             raise ValueError("market context deadline must be a valid HHMMSS time in [153000, 154000)")
+        return v
+
+    @field_validator("COLLECTION_SECTOR_MINUTE_DEADLINE_HHMMSS", mode="after")
+    @classmethod
+    def _check_sector_minute_deadline(cls, v: str) -> str:
+        if int(v[0:2]) > 23 or int(v[2:4]) > 59 or int(v[4:6]) > 59:
+            raise ValueError("sector minute deadline must be a valid HHMMSS time")
+        if v >= NXT_PREMARKET_HOUR_FLOOR:
+            raise ValueError("sector minute deadline must precede the NXT premarket window")
         return v
 
     @model_validator(mode="after")

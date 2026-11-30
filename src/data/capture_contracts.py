@@ -65,6 +65,7 @@ class CaptureDataset(StrEnum):
     AUCTION_PATH = "AUCTION_PATH"
     EXPECTED_INDEX_PATH = "EXPECTED_INDEX_PATH"
     MARKET_PROGRAM = "MARKET_PROGRAM"
+    SECTOR_MINUTE_BARS = "SECTOR_MINUTE_BARS"
 
 
 def _ensure_aware(value: datetime, field: str) -> datetime:
