@@ -237,6 +237,84 @@ def _publish_aftermarket_manifest(store, day, run_id, *, status):
     return store.publish_manifest(manifest)
 
 
+def _publish_premarket_manifest(store, day, run_id, *, status):
+    from datetime import datetime
+
+    from src.data.capture_contracts import CaptureDataset, CaptureManifest
+
+    manifest = CaptureManifest(
+        schema_version=1,
+        context=_capture_context(day, run_id, CaptureDataset.ORDERBOOK, "premarket-book"),
+        cohort=None,
+        completed_at=datetime.fromisoformat(f"{day}T08:50:00+09:00"),
+        entries=(),
+        artifacts=(),
+        status=status,
+    )
+    return store.publish_manifest(manifest)
+
+
+def _premarket_manifest(entry_statuses):
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+
+    from src.data.capture_contracts import CaptureDataset, CaptureManifest, CaptureStatus, CoverageEntry
+
+    day = "2026-09-18"
+    entries = tuple(
+        CoverageEntry(
+            symbol="005930",
+            dataset=CaptureDataset.ORDERBOOK,
+            venue="NXT",
+            session="nxt_premarket",
+            scheduled_at=datetime(2026, 9, 18, 8, 1, tzinfo=ZoneInfo("Asia/Seoul")),
+            status=status,
+            rows=0,
+            first_event_time=None,
+            last_event_time=None,
+            reason="test",
+            raw_refs=(),
+        )
+        for status in entry_statuses
+    )
+    return CaptureManifest(
+        schema_version=1,
+        context=_capture_context(day, "run-premarket", CaptureDataset.ORDERBOOK, "premarket-book"),
+        cohort=None,
+        completed_at=datetime.fromisoformat(f"{day}T08:50:00+09:00"),
+        entries=entries,
+        artifacts=(),
+        status=CaptureStatus.PARTIAL,
+    )
+
+
+def test_premarket_missing_is_issue() -> None:
+    """A standard day without any premarket-book manifest is reported as missing."""
+    from src.tools import daily_audit
+
+    assert daily_audit._audit_premarket_book(()) == ["collection:premarket_book:0:missing"]
+
+
+def test_premarket_failed_is_issue() -> None:
+    """FAILED premarket entries are reported with their count."""
+    from src.data.capture_contracts import CaptureStatus
+    from src.tools import daily_audit
+
+    manifest = _premarket_manifest([CaptureStatus.COMPLETE, CaptureStatus.FAILED, CaptureStatus.FAILED])
+
+    assert daily_audit._audit_premarket_book([manifest]) == ["collection:premarket_book:2:failed"]
+
+
+def test_premarket_partial_only_is_clean() -> None:
+    """Deadline PARTIAL entries on a contended morning are expected and stay out of the audit."""
+    from src.data.capture_contracts import CaptureStatus
+    from src.tools import daily_audit
+
+    manifest = _premarket_manifest([CaptureStatus.COMPLETE, CaptureStatus.PARTIAL])
+
+    assert daily_audit._audit_premarket_book([manifest]) == []
+
+
 def _publish_auction_close(store, day, run_id, symbols, *, clock, interval=60):
     from datetime import datetime
 
@@ -1605,6 +1683,7 @@ def test_audit_collection_passes_clean_when_everything_certified(tmp_path) -> No
     _publish_auction_open(store, day, "run-open", symbols, clock=clock)
     _publish_slow_manifest(store, day, "run-slow", status=CaptureStatus.COMPLETE)
     _publish_aftermarket_manifest(store, day, "run-aftermarket", status=CaptureStatus.COMPLETE)
+    _publish_premarket_manifest(store, day, "run-premarket", status=CaptureStatus.COMPLETE)
 
     # When
     issues = _audit(store, day, profile, clock, _audit_moment(day, "22:00:00"))

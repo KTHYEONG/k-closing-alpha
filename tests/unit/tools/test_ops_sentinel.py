@@ -586,6 +586,7 @@ def test_repository_services_satisfy_expected_contract() -> None:
         "kca-offsite-verify.service": 900,
         "kca-retrain.service": 1800,
         "kca-aftermarket-book.service": 16200,
+        "kca-premarket-book.service": 3300,
     }
     for unit, seconds in expected_units.items():
         from datetime import timedelta as _td

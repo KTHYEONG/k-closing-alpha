@@ -390,3 +390,55 @@ def test_handoff_disjoint_from_research() -> None:
         )
 
 
+
+
+def test_premarket_defaults_validate() -> None:
+    """Premarket book defaults use slot 4 and a non-overlapping sparse schedule with a skip window."""
+    profile = CollectionSettings()
+
+    assert profile.COLLECTION_PREMARKET_BOOK_SLOTS == ("4",)
+    assert profile.COLLECTION_PREMARKET_BOOK_SKIP_WINDOWS == ("083930-084130",)
+    assert CollectionSettings(COLLECTION_PREMARKET_BOOK_SLOTS="4").COLLECTION_PREMARKET_BOOK_SLOTS == ("4",)
+
+
+def test_premarket_sparse_outside_window_rejected() -> None:
+    """A sparse instant at or after the NXT premarket close is refused."""
+    with pytest.raises(ValueError, match="inside the NXT premarket window"):
+        CollectionSettings(COLLECTION_PREMARKET_BOOK_SPARSE_TIMES=("085000",))
+
+
+def test_premarket_sparse_overlap_rejected() -> None:
+    """Sparse sweeps closer together than their span are refused."""
+    with pytest.raises(ValueError, match="must not overlap"):
+        CollectionSettings(
+            COLLECTION_PREMARKET_BOOK_SPARSE_TIMES=("080100", "080200"),
+            COLLECTION_PREMARKET_BOOK_SPARSE_SPAN_SECONDS=150,
+        )
+
+
+def test_premarket_skip_window_malformed_rejected() -> None:
+    """A skip window whose start does not precede its end, or is not HHMMSS, is refused."""
+    with pytest.raises(ValueError, match="HHMMSS-HHMMSS"):
+        CollectionSettings(COLLECTION_PREMARKET_BOOK_SKIP_WINDOWS="0840-0839")
+    with pytest.raises(ValueError, match="HHMMSS-HHMMSS"):
+        CollectionSettings(COLLECTION_PREMARKET_BOOK_SKIP_WINDOWS="0840-084000")
+
+
+@pytest.mark.parametrize(
+    ("field", "value", "message"),
+    [
+        ("COLLECTION_PREMARKET_BOOK_SPARSE_TIMES", ("08010",), "must be HHMMSS strings"),
+        ("COLLECTION_PREMARKET_BOOK_SPARSE_TIMES", ("082000", "080100"), "strictly increasing"),
+        ("COLLECTION_PREMARKET_BOOK_SKIP_WINDOWS", "083930-083930", "start must precede its end"),
+    ],
+)
+def test_premarket_schedule_field_rejections(field: str, value: object, message: str) -> None:
+    """Malformed premarket instants and skip windows are refused with a named reason."""
+    with pytest.raises(ValueError, match=message):
+        CollectionSettings(**{field: value})
+
+
+def test_premarket_last_sweep_must_finish_before_close() -> None:
+    """The final sparse sweep cannot run past the NXT premarket close."""
+    with pytest.raises(ValueError, match="must finish before the NXT premarket close"):
+        CollectionSettings(COLLECTION_PREMARKET_BOOK_SPARSE_TIMES=("084500",), COLLECTION_PREMARKET_BOOK_SPARSE_SPAN_SECONDS=601)

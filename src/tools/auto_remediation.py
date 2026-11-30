@@ -106,6 +106,7 @@ FORBIDDEN_UNITS: frozenset[str] = frozenset(
         "kca-paper-entry.service",
         "kca-paper-exit.service",
         "kca-aftermarket-book.service",
+        "kca-premarket-book.service",
         "kca-kiwoom-token-rotate.service",
         "kca-retrain.service",
         "kca-daily-audit.service",

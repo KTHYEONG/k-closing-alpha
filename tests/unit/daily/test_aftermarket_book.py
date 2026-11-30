@@ -1261,3 +1261,28 @@ def test_second_run_in_same_process_logs_again(tmp_path: Path, caplog: Any) -> N
     second = len(_failure_messages(caplog)) - first
     assert first >= 1
     assert second == first
+
+
+def test_engine_extraction_keeps_aftermarket_labels(tmp_path: Path) -> None:
+    """Run ids and manifest labels stay aftermarket-specific after the shared engine extraction."""
+    from src.daily.aftermarket_book import run_aftermarket_book_capture
+
+    profile = _profile(tmp_path, COLLECTION_AFTERMARKET_BOOK_SPARSE_TIMES=("170000",))
+    state, sleep = _timed_runner(_seoul(2026, 9, 29, 16, 0))
+
+    manifests = _run(
+        run_aftermarket_book_capture(
+            "2026-09-29",
+            profile=profile,
+            store=_store(tmp_path),
+            clients=[_StubClient()],
+            dense_symbols=("000001",),
+            sparse_symbols=("000001",),
+            now_fn=lambda: state["now"],
+            sleep_fn=sleep,
+        )
+    )
+
+    assert manifests
+    assert all(m.context.run_id.startswith("aftermarket-book-") for m in manifests)
+    assert {m.context.capture_reason for m in manifests} == {"aftermarket-book"}

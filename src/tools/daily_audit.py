@@ -494,6 +494,28 @@ def _audit_aftermarket_book(manifests: Sequence[CaptureManifest]) -> list[str]:
     return []
 
 
+def _audit_premarket_book(manifests: Sequence[CaptureManifest]) -> list[str]:
+    """Audit morning NXT premarket order-book manifests for presence and failed requests.
+
+    PARTIAL entries are expected when the shared slot is contended and stay visible in the
+    manifests, so only missing manifests and FAILED entries are issues.
+
+    Args:
+        manifests: Verified manifests of the audited date.
+
+    Returns:
+        Issue strings ``collection:premarket_book:<count>:<reason>`` with reasons
+        missing (no premarket-book manifest) or failed (FAILED entries).
+    """
+    terminal = [m for m in manifests if m.context.capture_reason == "premarket-book"]
+    if not terminal:
+        return [_collection_issue("premarket_book", 0, "missing")]
+    failed = sum(1 for m in terminal for e in m.entries if e.status is CaptureStatus.FAILED)
+    if failed:
+        return [_collection_issue("premarket_book", failed, "failed")]
+    return []
+
+
 def audit_collection_manifests(
     trading_date: date,
     *,
@@ -554,6 +576,7 @@ def audit_collection_manifests(
     issues.extend(_audit_auction_sweeps(manifests, expected, profile, session_clock, audit_at))
     if session_clock == SessionClock.standard(trading_date):
         issues.extend(_audit_aftermarket_book(manifests))
+        issues.extend(_audit_premarket_book(manifests))
     issues.extend(_audit_slow_data(manifests, trading_date, audit_at))
     return tuple(issues)
 

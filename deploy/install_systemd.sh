@@ -34,6 +34,7 @@ systemctl --user enable --now \
   kca-tape-sweep.timer \
   kca-price-ingest.timer \
   kca-aftermarket-book.timer \
+  kca-premarket-book.timer \
   kca-daily-audit.timer \
   kca-audit-reconcile.timer \
   kca-backup.timer \

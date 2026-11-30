@@ -1,0 +1,11 @@
+[Unit]
+Description=KCA NXT premarket order-book capture (Mon-Fri 07:59:30 KST)
+
+[Timer]
+OnCalendar=Mon..Fri 07:59:30 Asia/Seoul
+AccuracySec=1s
+Persistent=false
+Unit=kca-premarket-book.service
+
+[Install]
+WantedBy=timers.target

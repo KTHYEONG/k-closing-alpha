@@ -41,6 +41,7 @@ def test_every_timer_file_uses_h_specifier_in_its_service() -> None:
         "kca-decision-extras.service",
         "kca-extended-backfill.service",
         "kca-aftermarket-book.service",
+        "kca-premarket-book.service",
         "kca-tape-sweep.service",
         "kca-order-entry.service",
         "kca-order-exit.service",
@@ -239,6 +240,7 @@ def test_containerized_units_use_shared_image_and_new_env_file() -> None:
         "kca-price-ingest.service",
         "kca-extended-backfill.service",
         "kca-aftermarket-book.service",
+        "kca-premarket-book.service",
     )
     for name in containerized:
         text = rendered_unit_text(root / name)
@@ -327,6 +329,7 @@ def test_kis_cache_mounted_only_for_units_using_kis_client() -> None:
         "kca-price-ingest.service",
         "kca-extended-backfill.service",
         "kca-aftermarket-book.service",
+        "kca-premarket-book.service",
         "kca-auction-open.service",
         "kca-auction-close.service",
         "kca-altdata-capture.service",
@@ -358,6 +361,7 @@ def test_kis_using_containerized_units_forward_key_pool_env_and_cache() -> None:
         "kca-price-ingest.service",
         "kca-extended-backfill.service",
         "kca-aftermarket-book.service",
+        "kca-premarket-book.service",
     )
 
     for name in kis_units:
@@ -404,6 +408,7 @@ def test_containerized_units_preserve_data_and_artifacts_mounts() -> None:
         "kca-price-ingest.service",
         "kca-extended-backfill.service",
         "kca-aftermarket-book.service",
+        "kca-premarket-book.service",
     )
     for name in containerized:
         text = rendered_unit_text(root / name)
@@ -457,6 +462,7 @@ def test_containerized_units_have_no_unmeasured_resource_caps() -> None:
         "kca-price-ingest.service",
         "kca-extended-backfill.service",
         "kca-aftermarket-book.service",
+        "kca-premarket-book.service",
     )
     for name in containerized:
         text = rendered_unit_text(root / name)
@@ -907,6 +913,7 @@ def test_kis_cache_mount_follows_non_root_home() -> None:
         "kca-price-ingest.service",
         "kca-extended-backfill.service",
         "kca-aftermarket-book.service",
+        "kca-premarket-book.service",
         "kca-auction-open.service",
         "kca-auction-close.service",
         "kca-altdata-capture.service",
@@ -1079,6 +1086,7 @@ def test_budget_lines_are_commented() -> None:
         "kca-core-snapshot.service",
         "kca-extended-backfill.service",
         "kca-aftermarket-book.service",
+        "kca-premarket-book.service",
         "kca-tape-sweep.service",
     )
     for name in budgeted:
@@ -1223,6 +1231,7 @@ def test_broker_units_mount_shared_admission_dir() -> None:
         "kca-kis-token-warmup.service",
         "kca-kiwoom-token-rotate.service",
         "kca-aftermarket-book.service",
+        "kca-premarket-book.service",
         "kca-archive-intraday-regular.service",
         "kca-archive-intraday.service",
         "kca-price-ingest.service",

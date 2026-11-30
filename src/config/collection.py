@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 from datetime import date
+from itertools import pairwise
 from pathlib import Path
 from typing import Annotated, Any, Self
 
@@ -16,9 +17,16 @@ from src.config.market_session import (
     KIWOOM_TAPE_DEPTH_DAYS,
     NXT_AFTERMARKET_HOUR_CEIL,
     NXT_AFTERMARKET_HOUR_FLOOR,
+    NXT_PREMARKET_HOUR_CEIL,
+    NXT_PREMARKET_HOUR_FLOOR,
     VERIFIED_CHART_ROUTES,
 )
 from src.data.capture_contracts import SessionClock
+
+
+def _hhmmss_plus_seconds(hhmmss: str, seconds: int) -> str:
+    total = int(hhmmss[0:2]) * 3600 + int(hhmmss[2:4]) * 60 + int(hhmmss[4:6]) + seconds
+    return f"{total // 3600:02d}{total % 3600 // 60:02d}{total % 60:02d}"
 
 
 class CollectionSettings(EnvSettings):
@@ -81,6 +89,12 @@ class CollectionSettings(EnvSettings):
         COLLECTION_AFTERMARKET_BOOK_DENSE_SECONDS: Dense aftermarket book spacing, default 60.
         COLLECTION_AFTERMARKET_BOOK_SPARSE_TIMES: Full-cohort sweep instants, default eleven evening times.
         COLLECTION_AFTERMARKET_BOOK_FLUSH_ROUNDS: Rounds buffered before a normalized flush, default 15.
+        COLLECTION_PREMARKET_BOOK_SLOTS: Explicit premarket book key slots, default ("4").
+        COLLECTION_PREMARKET_BOOK_DENSE_SECONDS: Dense premarket book spacing, default 60.
+        COLLECTION_PREMARKET_BOOK_SPARSE_TIMES: HHMMSS full-cohort sweep instants inside the NXT premarket window,
+            default 080100, 082000, 083500, 084500.
+        COLLECTION_PREMARKET_BOOK_SPARSE_SPAN_SECONDS: Duration of one sparse sweep, default 150.
+        COLLECTION_PREMARKET_BOOK_SKIP_WINDOWS: HHMMSS-HHMMSS windows with no premarket book request, default 083930-084130.
         COLLECTION_TRANSPORT_RETRIES: Extra tries after a transient transport error, default 2.
         COLLECTION_TRANSPORT_BACKOFF_SECONDS: Delay before the first retry, doubled per retry, default 3.0.
         COLLECTION_TICK_VENDOR_RETRIES: Extra passes after a transient Kiwoom tick body or transport failure, default 3; 0 disables;
@@ -177,6 +191,11 @@ class CollectionSettings(EnvSettings):
         default=("154500", "160500", "163000", "170000", "173000", "180000", "183000", "190000", "193000", "195000", "195800")
     )
     COLLECTION_AFTERMARKET_BOOK_FLUSH_ROUNDS: int = Field(default=15, gt=0)
+    COLLECTION_PREMARKET_BOOK_SLOTS: Annotated[tuple[str, ...], NoDecode] = Field(default=("4",))
+    COLLECTION_PREMARKET_BOOK_DENSE_SECONDS: int = Field(default=60, gt=0)
+    COLLECTION_PREMARKET_BOOK_SPARSE_TIMES: tuple[str, ...] = Field(default=("080100", "082000", "083500", "084500"))
+    COLLECTION_PREMARKET_BOOK_SPARSE_SPAN_SECONDS: int = Field(default=150, gt=0)
+    COLLECTION_PREMARKET_BOOK_SKIP_WINDOWS: Annotated[tuple[str, ...], NoDecode] = Field(default=("083930-084130",))
     COLLECTION_TRANSPORT_RETRIES: int = Field(default=2, ge=0)
     COLLECTION_TRANSPORT_BACKOFF_SECONDS: float = Field(default=3.0, ge=0, allow_inf_nan=False)
     COLLECTION_TICK_VENDOR_RETRIES: int = Field(default=3, ge=0)
@@ -198,7 +217,7 @@ class CollectionSettings(EnvSettings):
     COLLECTION_POSTCLOSE_SNAPSHOT_DEADLINE_HHMMSS: str = Field(default="153900", pattern=r"^\d{6}$")
     COLLECTION_POSTCLOSE_SNAPSHOT_CONCURRENCY: int = Field(default=4, gt=0, le=16)
 
-    @field_validator("COLLECTION_RESEARCH_SLOTS", "COLLECTION_AUCTION_HANDOFF_SLOTS", "COLLECTION_ALTDATA_EXTRA_SLOTS", "COLLECTION_BACKFILL_SLOTS", "COLLECTION_AFTERMARKET_BOOK_SLOTS", mode="before")
+    @field_validator("COLLECTION_RESEARCH_SLOTS", "COLLECTION_AUCTION_HANDOFF_SLOTS", "COLLECTION_ALTDATA_EXTRA_SLOTS", "COLLECTION_BACKFILL_SLOTS", "COLLECTION_AFTERMARKET_BOOK_SLOTS", "COLLECTION_PREMARKET_BOOK_SLOTS", mode="before")
     @classmethod
     def _parse_slot_env(cls, v: Any) -> Any:
         """Accept the slot-list spelling every env loader agrees on.
@@ -215,7 +234,7 @@ class CollectionSettings(EnvSettings):
         items = json.loads(text) if text.startswith("[") else text.split(",")
         return tuple(str(item).strip() for item in items if str(item).strip())
 
-    @field_validator("COLLECTION_RESEARCH_SLOTS", "COLLECTION_AUCTION_HANDOFF_SLOTS", "COLLECTION_ALTDATA_EXTRA_SLOTS", "COLLECTION_BACKFILL_SLOTS", "COLLECTION_AFTERMARKET_BOOK_SLOTS", mode="after")
+    @field_validator("COLLECTION_RESEARCH_SLOTS", "COLLECTION_AUCTION_HANDOFF_SLOTS", "COLLECTION_ALTDATA_EXTRA_SLOTS", "COLLECTION_BACKFILL_SLOTS", "COLLECTION_AFTERMARKET_BOOK_SLOTS", "COLLECTION_PREMARKET_BOOK_SLOTS", mode="after")
     @classmethod
     def _check_slots(cls, v: tuple[str, ...]) -> tuple[str, ...]:
         for slot in v:
@@ -237,6 +256,41 @@ class CollectionSettings(EnvSettings):
             if not (NXT_AFTERMARKET_HOUR_FLOOR <= item < NXT_AFTERMARKET_HOUR_CEIL):
                 raise ValueError("sparse times must lie inside the NXT aftermarket window")
             prev = item
+        return v
+
+    @field_validator("COLLECTION_PREMARKET_BOOK_SPARSE_TIMES", mode="after")
+    @classmethod
+    def _check_premarket_sparse_times(cls, v: tuple[str, ...]) -> tuple[str, ...]:
+        prev = ""
+        for item in v:
+            if not isinstance(item, str) or len(item) != 6 or not item.isdecimal():
+                raise ValueError("premarket sparse times must be HHMMSS strings")
+            if item <= prev:
+                raise ValueError("premarket sparse times must be strictly increasing")
+            if not (NXT_PREMARKET_HOUR_FLOOR <= item < NXT_PREMARKET_HOUR_CEIL):
+                raise ValueError("premarket sparse times must lie inside the NXT premarket window")
+            prev = item
+        return v
+
+    @field_validator("COLLECTION_PREMARKET_BOOK_SKIP_WINDOWS", mode="before")
+    @classmethod
+    def _parse_premarket_skip_env(cls, v: Any) -> Any:
+        """Accept the comma spelling shared by every env loader, like the blackout windows."""
+        if not isinstance(v, str):
+            return v
+        text = v.strip()
+        items = json.loads(text) if text.startswith("[") else text.split(",")
+        return tuple(str(item).strip() for item in items if str(item).strip())
+
+    @field_validator("COLLECTION_PREMARKET_BOOK_SKIP_WINDOWS", mode="after")
+    @classmethod
+    def _check_premarket_skip_windows(cls, v: tuple[str, ...]) -> tuple[str, ...]:
+        for item in v:
+            parts = item.split("-")
+            if len(parts) != 2 or any(len(part) != 6 or not part.isdecimal() for part in parts):
+                raise ValueError("premarket skip windows must be HHMMSS-HHMMSS")
+            if not parts[0] < parts[1]:
+                raise ValueError("premarket skip window start must precede its end")
         return v
 
     @field_validator("COLLECTION_TOSS_BACKFILL_BLACKOUT_WINDOWS", mode="before")
@@ -302,6 +356,15 @@ class CollectionSettings(EnvSettings):
 
     @model_validator(mode="after")
     def _check_profile(self) -> Self:
+        spans = self.COLLECTION_PREMARKET_BOOK_SPARSE_SPAN_SECONDS
+        sparse = self.COLLECTION_PREMARKET_BOOK_SPARSE_TIMES
+        for start, end in pairwise(sparse):
+            if _hhmmss_plus_seconds(start, spans) > end:
+                raise ValueError("premarket sparse sweeps must not overlap")
+        if self.COLLECTION_PREMARKET_BOOK_SPARSE_TIMES and (
+            _hhmmss_plus_seconds(self.COLLECTION_PREMARKET_BOOK_SPARSE_TIMES[-1], spans) > NXT_PREMARKET_HOUR_CEIL
+        ):
+            raise ValueError("last premarket sparse sweep must finish before the NXT premarket close")
         if self.COLLECTION_TICK_REPAIR_MAX_PAGES < self.COLLECTION_CHART_MAX_PAGES:
             raise ValueError("repair budget must be at least the normal page budget")
         if not self.COLLECTION_PIT_BACKFILL_MIN_CHANGE_RATIO < self.COLLECTION_PIT_BACKFILL_MAX_CHANGE_RATIO:

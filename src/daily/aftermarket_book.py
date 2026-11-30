@@ -8,7 +8,7 @@ import logging
 import os
 import traceback
 import uuid
-from collections.abc import Awaitable, Callable, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 from pathlib import Path
@@ -67,6 +67,23 @@ class BookRound:
 
     scheduled_at: datetime
     kind: Literal["dense", "sparse"]
+
+
+@dataclass(frozen=True)
+class BookSessionPlan:
+    """Venue, schedule and labelling of one order-book capture session."""
+
+    stage: str
+    reason: str
+    dense_reason: str
+    sparse_reason: str
+    run_prefix: str
+    rounds: tuple[BookRound, ...]
+    ceil: datetime
+    venues_for: Callable[[datetime], tuple[str, ...]]
+    venue_session: Mapping[str, str]
+    orderbook_session: str
+    flush_rounds: int
 
 
 def _at_hhmmss(trading_day: date, hhmmss: str) -> datetime:
@@ -128,6 +145,27 @@ def venues_for_round(scheduled_at: datetime) -> tuple[Literal["KRX", "NXT"], ...
     return ("KRX", "NXT")
 
 
+def build_aftermarket_plan(trading_date: date, profile: CollectionSettings) -> BookSessionPlan:
+    """Build the evening NXT and KRX aftermarket session from the collection profile."""
+    return BookSessionPlan(
+        stage="aftermarket_book",
+        reason="aftermarket-book",
+        dense_reason=_DENSE_REASON,
+        sparse_reason=_SPARSE_REASON,
+        run_prefix="aftermarket-book",
+        rounds=aftermarket_book_rounds(
+            trading_date,
+            dense_seconds=int(profile.COLLECTION_AFTERMARKET_BOOK_DENSE_SECONDS),
+            sparse_times=tuple(profile.COLLECTION_AFTERMARKET_BOOK_SPARSE_TIMES),
+        ),
+        ceil=_at_hhmmss(trading_date, NXT_AFTERMARKET_HOUR_CEIL),
+        venues_for=venues_for_round,
+        venue_session=_VENUE_SESSION,
+        orderbook_session="aftermarket",
+        flush_rounds=int(profile.COLLECTION_AFTERMARKET_BOOK_FLUSH_ROUNDS),
+    )
+
+
 def _rank_pool_symbols(snapshot_date: str, rank_pool_path: Path | None) -> tuple[str, ...] | None:
     from src.config.base import RANK_POOL_PARQUET_NAME
 
@@ -156,6 +194,7 @@ def resolve_book_universes(
     now: datetime,
     held: HeldRoster,
     rank_pool_path: Path | None = None,
+    stage: str = "aftermarket_book",
 ) -> tuple[tuple[str, ...], tuple[str, ...]]:
     """Resolve the dense (rank pool plus positions) and sparse (cohort plus dense) universes.
 
@@ -166,6 +205,7 @@ def resolve_book_universes(
         held: Open-lot roster read once by the caller; a not-ok roster is logged here and
             must be propagated by the caller as ``roster_incomplete``.
         rank_pool_path: Rank-pool parquet override (tests); None uses the production path.
+        stage: Log stage token of the calling session.
 
     Returns:
         Sorted unique ``(dense_symbols, sparse_symbols)`` 6-char code tuples.
@@ -173,20 +213,21 @@ def resolve_book_universes(
     positions = held.symbols
     if not held.ok:
         logger.warning(
-            "[DATA] stage=aftermarket_book status=INCOMPLETE reason=held_roster_unavailable error=%s date=%s",
+            "[DATA] stage=%s status=INCOMPLETE reason=held_roster_unavailable error=%s date=%s",
+            stage,
             held.failure_reason,
             snapshot_date,
         )
     pool = _rank_pool_symbols(snapshot_date, rank_pool_path)
     if pool is None:
-        logger.warning("[DATA] stage=aftermarket_book rank_pool=MISSING date=%s", snapshot_date)
+        logger.warning("[DATA] stage=%s rank_pool=MISSING date=%s", stage, snapshot_date)
         dense = positions
     else:
         dense = tuple(sorted(set(pool) | set(positions)))
     try:
         cohort = store.read_cohort(snapshot_date, available_by=now)
     except FileNotFoundError:
-        logger.warning("[DATA] stage=aftermarket_book cohort=MISSING date=%s", snapshot_date)
+        logger.warning("[DATA] stage=%s cohort=MISSING date=%s", stage, snapshot_date)
         return dense, dense
     sparse = tuple(sorted({str(item).strip().zfill(6) for item in cohort.eligible_symbols if str(item).strip()} | set(dense)))
     return dense, sparse
@@ -267,6 +308,64 @@ async def run_aftermarket_book_capture(
         ValueError: Empty clients or invalid snapshot_date.
         OSError: Raw, partition or manifest persistence fails.
     """
+    try:
+        trading_day = date.fromisoformat(snapshot_date)
+    except ValueError:
+        raise ValueError(f"Invalid snapshot_date: {snapshot_date!r}") from None
+    return await run_book_capture(
+        snapshot_date,
+        plan=build_aftermarket_plan(trading_day, profile),
+        store=store,
+        clients=clients,
+        dense_symbols=dense_symbols,
+        sparse_symbols=sparse_symbols,
+        concurrency_per_key=int(profile.COLLECTION_CONCURRENCY_PER_KEY),
+        roster_incomplete=roster_incomplete,
+        degraded_slots=degraded_slots,
+        research_symbols=research_symbols,
+        now_fn=now_fn,
+        sleep_fn=sleep_fn,
+    )
+
+
+async def run_book_capture(
+    snapshot_date: str,
+    *,
+    plan: BookSessionPlan,
+    store: CaptureStore,
+    clients: Sequence[Any],
+    dense_symbols: Sequence[str],
+    sparse_symbols: Sequence[str],
+    concurrency_per_key: int,
+    roster_incomplete: bool = False,
+    degraded_slots: Sequence[str] = (),
+    research_symbols: Sequence[str] = (),
+    now_fn: Callable[[], datetime] | None = None,
+    sleep_fn: Callable[[float], Awaitable[None]] | None = None,
+) -> tuple[CaptureManifest, ...]:
+    """Observe NXT or KRX order books on the schedule of one session plan, without placing orders.
+
+    Args:
+        snapshot_date: KST trading date being observed.
+        plan: Rounds, venues and labels of the session.
+        store: Capture store for raw responses and manifests.
+        clients: Token-ready KIS clients bound to the session's book slots.
+        dense_symbols: Dense universe.
+        sparse_symbols: Sparse universe.
+        concurrency_per_key: In-flight limit per client.
+        roster_incomplete: True when the held-position roster could not be fully read.
+        degraded_slots: Slots whose token issuance failed before capture.
+        research_symbols: Research extras swept after the sparse universe in sparse rounds only.
+        now_fn: Aware clock; None uses Asia/Seoul now.
+        sleep_fn: Wait primitive; None uses asyncio.sleep.
+
+    Returns:
+        Published manifests, one per (flush block, venue).
+
+    Raises:
+        ValueError: Empty clients or invalid snapshot_date.
+        OSError: Raw, partition or manifest persistence fails.
+    """
     now_clock = now_fn or (lambda: datetime.now(SEOUL))
     sleeper = sleep_fn or asyncio.sleep
     injected_clock = now_fn is not None
@@ -275,11 +374,11 @@ async def run_aftermarket_book_capture(
     except ValueError:
         raise ValueError(f"Invalid snapshot_date: {snapshot_date!r}") from None
     if not clients:
-        raise ValueError("aftermarket book capture requires prewarmed data clients")
+        raise ValueError(f"{plan.stage.replace('_', ' ')} capture requires prewarmed data clients")
     if degraded_slots:
         logger.warning(
-            "[DATA] stage=aftermarket_book status=DEGRADED reason=slot_token_failed slots=%s healthy=%d",
-            ",".join(degraded_slots), len(clients),
+            "[DATA] stage=%s status=DEGRADED reason=slot_token_failed slots=%s healthy=%d",
+            plan.stage, ",".join(degraded_slots), len(clients),
         )
     dense = tuple(sorted({str(item).strip().zfill(6) for item in dense_symbols if str(item).strip()}))
     sparse = tuple(sorted({str(item).strip().zfill(6) for item in sparse_symbols if str(item).strip()}))
@@ -291,13 +390,9 @@ async def run_aftermarket_book_capture(
     )
     research_set = frozenset(research)
     sparse_universe = (*sparse, *research)
-    rounds = aftermarket_book_rounds(
-        trading_day,
-        dense_seconds=int(profile.COLLECTION_AFTERMARKET_BOOK_DENSE_SECONDS),
-        sparse_times=tuple(profile.COLLECTION_AFTERMARKET_BOOK_SPARSE_TIMES),
-    )
-    flush_rounds = int(profile.COLLECTION_AFTERMARKET_BOOK_FLUSH_ROUNDS)
-    ceil = _at_hhmmss(trading_day, NXT_AFTERMARKET_HOUR_CEIL)
+    rounds = plan.rounds
+    flush_rounds = plan.flush_rounds
+    ceil = plan.ceil
     start_now = now_clock()
     missed: set[datetime] = {item.scheduled_at for item in rounds if item.scheduled_at < start_now}
     nx_unlisted: set[str] = set()
@@ -307,7 +402,7 @@ async def run_aftermarket_book_capture(
     rows_total = 0
     seen_failure_kinds: set[tuple[str, str, str]] = set()
     block_failure_counts: dict[tuple[str, str], int] = {}
-    sem = asyncio.Semaphore(int(profile.COLLECTION_CONCURRENCY_PER_KEY) * len(clients))
+    sem = asyncio.Semaphore(int(concurrency_per_key) * len(clients))
 
     def _note_request_failure(
         client: Any, symbol: str, venue: str, kind: str, *, exc: BaseException | None = None, msg_cd: str = ""
@@ -319,7 +414,8 @@ async def run_aftermarket_book_capture(
         seen_failure_kinds.add((venue, kind, key_id))
         trace = "\n" + redact_for_egress("".join(traceback.format_exception(exc))) if exc is not None else ""
         logger.warning(
-            "[DATA] stage=aftermarket_book status=REQUEST_FAILED symbol=%s venue=%s key_id=%s error=%s msg_cd=%s%s",
+            "[DATA] stage=%s status=REQUEST_FAILED symbol=%s venue=%s key_id=%s error=%s msg_cd=%s%s",
+            plan.stage,
             symbol,
             venue,
             key_id,
@@ -346,7 +442,7 @@ async def run_aftermarket_book_capture(
                 symbol=symbol,
                 dataset=CaptureDataset.ORDERBOOK,
                 venue=venue,
-                session=_VENUE_SESSION[venue],
+                session=plan.venue_session[venue],
                 scheduled_at=scheduled_at,
                 status=CaptureStatus.NOT_APPLICABLE,
                 rows=0,
@@ -360,7 +456,7 @@ async def run_aftermarket_book_capture(
                 symbol=symbol,
                 dataset=CaptureDataset.ORDERBOOK,
                 venue=venue,
-                session=_VENUE_SESSION[venue],
+                session=plan.venue_session[venue],
                 scheduled_at=scheduled_at,
                 status=CaptureStatus.PARTIAL,
                 rows=0,
@@ -369,7 +465,7 @@ async def run_aftermarket_book_capture(
                 reason="deadline",
                 raw_refs=(),
             ), []
-        reason = _DENSE_REASON if round_kind == "dense" else _SPARSE_REASON
+        reason = plan.dense_reason if round_kind == "dense" else plan.sparse_reason
         async with sem:
             try:
                 payload = await client.get_orderbook_snapshot(
@@ -382,7 +478,7 @@ async def run_aftermarket_book_capture(
                     symbol=symbol,
                     dataset=CaptureDataset.ORDERBOOK,
                     venue=venue,
-                    session=_VENUE_SESSION[venue],
+                    session=plan.venue_session[venue],
                     scheduled_at=scheduled_at,
                     status=CaptureStatus.PARTIAL,
                     rows=0,
@@ -407,7 +503,7 @@ async def run_aftermarket_book_capture(
             endpoint="inquire-asking-price-exp-ccn",
             symbol=symbol,
             venue=venue,
-            session=_VENUE_SESSION[venue],
+            session=plan.venue_session[venue],
             capture_reason=reason,
             cohort_id=None,
             scheduled_at=scheduled_at,
@@ -433,7 +529,7 @@ async def run_aftermarket_book_capture(
                 symbol=symbol,
                 dataset=CaptureDataset.ORDERBOOK,
                 venue=venue,
-                session=_VENUE_SESSION[venue],
+                session=plan.venue_session[venue],
                 scheduled_at=scheduled_at,
                 status=CaptureStatus.NOT_APPLICABLE,
                 rows=0,
@@ -451,7 +547,7 @@ async def run_aftermarket_book_capture(
             symbol=symbol,
             dataset=CaptureDataset.ORDERBOOK,
             venue=venue,
-            session=_VENUE_SESSION[venue],
+            session=plan.venue_session[venue],
             scheduled_at=scheduled_at,
             status=CaptureStatus.COMPLETE if ok else CaptureStatus.PARTIAL,
             rows=len(rows),
@@ -465,14 +561,14 @@ async def run_aftermarket_book_capture(
         for block, block_start in enumerate(range(0, len(rounds), max(flush_rounds, 1))):
             block_rounds = rounds[block_start : block_start + max(flush_rounds, 1)]
             block_run_ids = {
-                venue: f"aftermarket-book-{snapshot_date}-b{block}-{venue.lower()}-{uuid.uuid4().hex[:8]}"
-                for venue in ("KRX", "NXT")
+                venue: f"{plan.run_prefix}-{snapshot_date}-b{block}-{venue.lower()}-{uuid.uuid4().hex[:8]}"
+                for venue in plan.venue_session
             }
-            per_venue_entries: dict[str, dict[str, list[CoverageEntry]]] = {"KRX": {}, "NXT": {}}
+            per_venue_entries: dict[str, dict[str, list[CoverageEntry]]] = {venue: {} for venue in plan.venue_session}
             for offset, book_round in enumerate(block_rounds):
                 round_index = block_start + offset
                 universe = sparse_universe if book_round.kind == "sparse" else dense
-                venues = venues_for_round(book_round.scheduled_at)
+                venues = plan.venues_for(book_round.scheduled_at)
                 if book_round.scheduled_at in missed:
                     for venue in venues:
                         for symbol in universe:
@@ -481,7 +577,7 @@ async def run_aftermarket_book_capture(
                                     symbol=symbol,
                                     dataset=CaptureDataset.ORDERBOOK,
                                     venue=venue,
-                                    session=_VENUE_SESSION[venue],
+                                    session=plan.venue_session[venue],
                                     scheduled_at=book_round.scheduled_at,
                                     status=CaptureStatus.PARTIAL,
                                     rows=0,
@@ -502,7 +598,7 @@ async def run_aftermarket_book_capture(
                 else:
                     deadline = ceil
                 coros: list[Awaitable[tuple[CoverageEntry, list[dict[str, Any]]]]] = []
-                keys: list[tuple[Literal["KRX", "NXT"], str]] = []
+                keys: list[tuple[str, str]] = []
                 position = 0
                 for venue in venues:
                     for symbol in universe:
@@ -525,12 +621,12 @@ async def run_aftermarket_book_capture(
                 for (venue, symbol), (entry, rows) in zip(keys, await asyncio.gather(*coros)):
                     per_venue_entries[venue].setdefault(symbol, []).append(entry)
                     buffer.extend(rows)
-            append_orderbook_snapshots(buffer, snapshot_date, session="aftermarket")
+            append_orderbook_snapshots(buffer, snapshot_date, session=plan.orderbook_session)
             rows_total += len(buffer)
             buffer = []
             completed_at = now_clock()
             ok = late = failed = unlisted = 0
-            for venue in ("KRX", "NXT"):
+            for venue in plan.venue_session:
                 by_symbol = per_venue_entries[venue]
                 if not by_symbol:
                     continue
@@ -543,13 +639,21 @@ async def run_aftermarket_book_capture(
                         listed = next(item for item in parts if item.status == CaptureStatus.NOT_APPLICABLE)
                         merged = listed
                     elif any(item.reason == "missed_start" for item in parts if item.status == CaptureStatus.PARTIAL):
-                        merged = _merge_block_entries(symbol, venue, parts, "missed_start")
+                        merged = _merge_block_entries(
+                            symbol, venue, parts, "missed_start", session=plan.venue_session[venue], complete_reason=plan.reason
+                        )
                     elif any(item.reason == "deadline" for item in parts if item.status == CaptureStatus.PARTIAL):
-                        merged = _merge_block_entries(symbol, venue, parts, "deadline")
+                        merged = _merge_block_entries(
+                            symbol, venue, parts, "deadline", session=plan.venue_session[venue], complete_reason=plan.reason
+                        )
                     elif any(item.status == CaptureStatus.PARTIAL for item in parts):
-                        merged = _merge_block_entries(symbol, venue, parts, "vendor_failure")
+                        merged = _merge_block_entries(
+                            symbol, venue, parts, "vendor_failure", session=plan.venue_session[venue], complete_reason=plan.reason
+                        )
                     else:
-                        merged = _merge_block_entries(symbol, venue, parts, "aftermarket-book")
+                        merged = _merge_block_entries(
+                            symbol, venue, parts, plan.reason, session=plan.venue_session[venue], complete_reason=plan.reason
+                        )
                     merged_entries.append(merged)
                     if merged.status == CaptureStatus.COMPLETE:
                         ok += 1
@@ -565,11 +669,11 @@ async def run_aftermarket_book_capture(
                     run_id=block_run_ids[venue],
                     dataset=CaptureDataset.ORDERBOOK,
                     vendor="kis",
-                    endpoint="aftermarket-book",
+                    endpoint=plan.reason,
                     symbol=None,
                     venue="owner-local",
-                    session=_VENUE_SESSION[venue],
-                    capture_reason="aftermarket-book",
+                    session=plan.venue_session[venue],
+                    capture_reason=plan.reason,
                     cohort_id=None,
                     scheduled_at=None,
                 )
@@ -604,7 +708,8 @@ async def run_aftermarket_book_capture(
             )
             block_failure_counts.clear()
             logger.info(
-                "[DATA] stage=aftermarket_book block=%d rounds=%d ok=%d late=%d failed=%d nx_unlisted=%d rows_total=%d request_errors=%s",
+                "[DATA] stage=%s block=%d rounds=%d ok=%d late=%d failed=%d nx_unlisted=%d rows_total=%d request_errors=%s",
+                plan.stage,
                 block,
                 len(block_rounds),
                 ok,
@@ -614,12 +719,18 @@ async def run_aftermarket_book_capture(
                 rows_total,
                 request_errors,
             )
-    append_orderbook_snapshots(buffer, snapshot_date, session="aftermarket")
+    append_orderbook_snapshots(buffer, snapshot_date, session=plan.orderbook_session)
     return tuple(manifests)
 
 
 def _merge_block_entries(
-    symbol: str, venue: str, parts: Sequence[CoverageEntry], reason: str
+    symbol: str,
+    venue: str,
+    parts: Sequence[CoverageEntry],
+    reason: str,
+    *,
+    session: str,
+    complete_reason: str,
 ) -> CoverageEntry:
     """Fold one symbol's per-request outcomes in a flush block into a single entry."""
     rows = sum(item.rows for item in parts)
@@ -627,12 +738,12 @@ def _merge_block_entries(
     starts = [item.first_event_time for item in parts if item.first_event_time is not None]
     ends = [item.last_event_time for item in parts if item.last_event_time is not None]
     stamp = parts[0].scheduled_at
-    complete = reason == "aftermarket-book"
+    complete = reason == complete_reason
     return CoverageEntry(
         symbol=symbol,
         dataset=CaptureDataset.ORDERBOOK,
         venue=venue,
-        session=_VENUE_SESSION[venue],
+        session=session,
         scheduled_at=stamp,
         status=CaptureStatus.COMPLETE if complete else CaptureStatus.PARTIAL,
         rows=rows,

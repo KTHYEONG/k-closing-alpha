@@ -1,0 +1,18 @@
+[Unit]
+Description=KCA NXT premarket order-book capture (research, no orders)
+After=kca-kis-token-warmup.service
+OnFailure=kca-alert@%n.service
+
+[Service]
+Type=oneshot
+WorkingDirectory=%h/k-closing-alpha
+EnvironmentFile=%h/quant-secrets/k-closing-alpha.env
+EnvironmentFile=%h/quant-secrets/kis-data.env
+Environment=TZ=Asia/Seoul
+Environment=KIS_DATA_ROLE=batch
+# 07:59:30 시작 → 08:57:30 하드 스톱 (NXT 프리마켓 종료 08:50 이후 여유)
+TimeoutStartSec=58min
+# 08:50 NXT 프리마켓 종료 + flush 여유; 고정 세션이라 타임아웃(58min) 이내로 둔다.
+X-ExpectedRuntimeSec=3300
+ExecStart=%h/.local/lib/kca/kca-run premarket-book --kis-data --admission standard --role batch -- uv run python -m src.daily.premarket_book
+ExecStopPost=-/usr/bin/docker rm -f kca-premarket-book
