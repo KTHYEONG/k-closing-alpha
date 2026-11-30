@@ -516,6 +516,25 @@ def _audit_premarket_book(manifests: Sequence[CaptureManifest]) -> list[str]:
     return []
 
 
+def _audit_market_context(manifests: Sequence[CaptureManifest]) -> list[str]:
+    """Audit the post-close market-context manifests for presence and failed requests.
+
+    Args:
+        manifests: Verified manifests of the audited date.
+
+    Returns:
+        Issue strings ``collection:market_context:<count>:<reason>`` with reasons
+        missing (no market-context manifest) or failed (FAILED entries).
+    """
+    terminal = [m for m in manifests if m.context.capture_reason == "market-context"]
+    if not terminal:
+        return [_collection_issue("market_context", 0, "missing")]
+    failed = sum(1 for m in terminal for e in m.entries if e.status is CaptureStatus.FAILED)
+    if failed:
+        return [_collection_issue("market_context", failed, "failed")]
+    return []
+
+
 def audit_collection_manifests(
     trading_date: date,
     *,
@@ -577,6 +596,7 @@ def audit_collection_manifests(
     if session_clock == SessionClock.standard(trading_date):
         issues.extend(_audit_aftermarket_book(manifests))
         issues.extend(_audit_premarket_book(manifests))
+        issues.extend(_audit_market_context(manifests))
     issues.extend(_audit_slow_data(manifests, trading_date, audit_at))
     return tuple(issues)
 

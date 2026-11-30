@@ -63,6 +63,8 @@ class CaptureDataset(StrEnum):
     DERIVATIVES_BASIS = "DERIVATIVES_BASIS"
     PROGRAM_DAILY = "PROGRAM_DAILY"
     AUCTION_PATH = "AUCTION_PATH"
+    EXPECTED_INDEX_PATH = "EXPECTED_INDEX_PATH"
+    MARKET_PROGRAM = "MARKET_PROGRAM"
 
 
 def _ensure_aware(value: datetime, field: str) -> datetime:

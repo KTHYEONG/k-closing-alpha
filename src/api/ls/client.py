@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import re
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 
 from src.api._common import deadline_remaining, now_seoul, parse_expires_in, resolve_chart_budget, validate_target_ymd
 from src.api._token_client import SharedTokenClientMixin
@@ -26,6 +26,7 @@ logger = logging.getLogger(__name__)
 
 _YMD_RE = re.compile(r"^\d{8}$")
 _HHMMSS_RE = re.compile(r"^\d{6}$")
+_UPCODE_RE = re.compile(r"^[0-9]{3}$")
 
 LS_AUTH_REJECTED_RSP_CODES: frozenset[str] = AUTH_REJECTION_CODES["ls"]
 LS_THROTTLE_RSP_CODE: str = next(iter(RATE_LIMIT_RSP_CODES["ls"]))
@@ -83,8 +84,9 @@ class LsApiClient(SharedTokenClientMixin):
         tr_cont: str = "N",
         tr_cont_key: str = "",
         max_retries: int | None = None,
+        path: str = "/stock/chart",
     ) -> tuple[dict[str, Any], dict[str, str]]:
-        """POST one LS chart TR and return (json body, response headers).
+        """POST one LS TR and return (json body, response headers).
 
         LS signals throttling in the body (``rsp_cd == "IGW00201"``), not with HTTP 429. HTTP 429 is therefore not
         retried here; it is returned to the caller. Throttled attempts back off exponentially
@@ -100,6 +102,7 @@ class LsApiClient(SharedTokenClientMixin):
             tr_cont: Continuation flag header.
             tr_cont_key: Continuation cursor header.
             max_retries: Rate-limit attempts; None means ``LS_RATE_LIMIT_MAX_RETRIES`` captured at construction.
+            path: Endpoint path appended to ``base_url``.
 
         Returns:
             The body and headers of the last HTTP call. A second consecutive auth rejection, or an exhausted
@@ -117,7 +120,7 @@ class LsApiClient(SharedTokenClientMixin):
 
         def open_request(token: str) -> Any:
             return session.post(
-                f"{self.base_url}/stock/chart",
+                f"{self.base_url}{path}",
                 json={**body, "tr_cd": tr_cd},
                 headers={
                     "content-type": "application/json; charset=utf-8",
@@ -542,3 +545,30 @@ class LsApiClient(SharedTokenClientMixin):
             "pages_fetched": pages_fetched,
             "continuation": metadata,
         }
+
+    async def get_expected_index_path(
+        self, session: aiohttp.ClientSession, upcode: str, phase: Literal["open", "close"]
+    ) -> dict[str, Any]:
+        """Return the vendor t1485 expected-index body for one index code and phase.
+
+        Args:
+            session: Open HTTP session.
+            upcode: Three-digit index code.
+            phase: ``open`` for the 08:50-09:00 path, ``close`` for the 15:20-15:30 path.
+
+        Returns:
+            The vendor body, unchanged.
+
+        Raises:
+            ValueError: ``upcode`` is not three ASCII digits.
+        """
+        if not _UPCODE_RE.fullmatch(upcode):
+            raise ValueError("upcode must be three ASCII digits")
+        body, _ = await self._post_tr(
+            session,
+            "t1485",
+            upcode,
+            {"t1485InBlock": {"upcode": upcode, "gubun": "1" if phase == "open" else "2"}},
+            path="/indtp/market-data",
+        )
+        return body

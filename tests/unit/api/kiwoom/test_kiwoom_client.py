@@ -2567,3 +2567,109 @@ def test_kiwoom_tick_server_timeout_near_deadline_is_still_transport() -> None:
     )
     assert res["termination_reason"] == "vendor_failure"
     assert res["transport_error"] == "ServerTimeoutError"
+
+
+def _program_page(rows: list[dict], return_code: int = 0, cont_yn: str = "N", next_key: str = "") -> tuple[dict, dict]:
+    body = {"prm_trde_trnsn": rows, "return_code": return_code, "return_msg": ""}
+    return body, {"cont-yn": cont_yn, "next-key": next_key}
+
+
+def _program_client(pages: list[tuple[dict, dict]]) -> tuple[KiwoomApiClient, dict[str, Any]]:
+    client = _kiwoom_client()
+    state: dict[str, Any] = {"calls": 0, "bodies": [], "cursors": []}
+
+    async def fake_post_tr(session: Any, api_id: str, path: str, body: dict, cont_yn: str = "N", next_key: str = "", **_: Any) -> tuple[dict, dict]:
+        assert state["calls"] < len(pages), "unnecessary extra page requested"
+        assert api_id == "ka90005"
+        assert path == "/api/dostk/mrkcond"
+        state["calls"] += 1
+        state["bodies"].append(body)
+        state["cursors"].append((cont_yn, next_key))
+        return pages[state["calls"] - 1]
+
+    client._post_tr = fake_post_tr  # type: ignore[method-assign]
+    return client, state
+
+
+def test_kiwoom_program_trend_pages_follow_next_key_until_cont_stops() -> None:
+    client, state = _program_client(
+        [
+            _program_page([{"cntr_tm": "153000"}], cont_yn="Y", next_key="k1"),
+            _program_page([{"cntr_tm": "152900"}], cont_yn="Y", next_key="k2"),
+            _program_page([{"cntr_tm": "152800"}], cont_yn="N"),
+        ]
+    )
+    rows = asyncio.run(
+        client.get_program_trend_intraday(
+            object(), trading_date="2026-11-30", market_code="P00101", exchange="1", max_pages=8
+        )
+    )
+    assert [r["cntr_tm"] for r in rows] == ["153000", "152900", "152800"]
+    assert state["calls"] == 3
+    assert state["cursors"] == [("N", ""), ("Y", "k1"), ("Y", "k2")]
+    assert state["bodies"][0] == {
+        "date": "20261130",
+        "amt_qty_tp": "1",
+        "mrkt_tp": "P00101",
+        "min_tic_tp": "1",
+        "stex_tp": "1",
+    }
+
+
+def test_kiwoom_program_trend_stops_at_max_pages() -> None:
+    client, state = _program_client(
+        [_program_page([{"cntr_tm": "153000"}], cont_yn="Y", next_key="k")] * 2
+    )
+    rows = asyncio.run(
+        client.get_program_trend_intraday(
+            object(), trading_date="20261130", market_code="P00101", exchange="1", max_pages=2
+        )
+    )
+    assert len(rows) == 2
+    assert state["calls"] == 2
+
+
+def test_kiwoom_program_trend_nonzero_return_code_raises_naming_code() -> None:
+    client, _ = _program_client([_program_page([], return_code=7)])
+    with pytest.raises(RuntimeError, match="return_code=7"):
+        asyncio.run(
+            client.get_program_trend_intraday(
+                object(), trading_date="20261130", market_code="P00101", exchange="1", max_pages=3
+            )
+        )
+
+
+def test_kiwoom_program_trend_observer_sees_each_page_before_parse() -> None:
+    client, _ = _program_client(
+        [_program_page([{"cntr_tm": "153000"}], cont_yn="Y", next_key="k"), _program_page([], cont_yn="N")]
+    )
+    seen: list[tuple[Any, ...]] = []
+    asyncio.run(
+        client.get_program_trend_intraday(
+            object(),
+            trading_date="20261130",
+            market_code="P00101",
+            exchange="1",
+            max_pages=8,
+            on_page=lambda *a: seen.append(a),
+        )
+    )
+    assert [a[4] for a in seen] == [0, 1]
+    assert seen[0][1]["vendor"] == "kiwoom"
+    assert seen[0][1]["endpoint"] == "program-trend-intraday"
+    assert seen[0][1]["next-key"] == "k"
+    assert seen[0][0]["return_code"] == 0
+
+
+def test_kiwoom_program_trend_observer_failure_is_raw_capture_error() -> None:
+    client, _ = _program_client([_program_page([{"cntr_tm": "153000"}])])
+
+    def _boom(*args: Any) -> None:
+        raise RuntimeError("store down")
+
+    with pytest.raises(RawCaptureError, match="store down"):
+        asyncio.run(
+            client.get_program_trend_intraday(
+                object(), trading_date="20261130", market_code="P00101", exchange="1", max_pages=2, on_page=_boom
+            )
+        )

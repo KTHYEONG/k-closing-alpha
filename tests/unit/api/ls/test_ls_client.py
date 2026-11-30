@@ -1446,3 +1446,58 @@ def test_ls_vendor_failure_log_masks_credentials(caplog) -> None:
     assert "VENDOR_FAILURE" in text
     assert "SECRET123" not in text
     assert "abc.def.ghi" not in text
+
+
+class _RecordingSession:
+    def __init__(self) -> None:
+        self.urls: list[str] = []
+        self.json_bodies: list[dict[str, Any]] = []
+
+    def post(self, url: str, json: dict[str, Any], headers: dict[str, str]) -> object:
+        self.urls.append(url)
+        self.json_bodies.append(json)
+        return object()
+
+
+def _capture_send(monkeypatch: pytest.MonkeyPatch, body: dict[str, Any]) -> _RecordingSession:
+    import src.api.ls.client as ls_client_mod
+
+    session = _RecordingSession()
+
+    async def fake_send(open_request: Any, **_: Any) -> Any:
+        open_request("t")
+        return type("Resp", (), {"body": body, "headers": {}})()
+
+    monkeypatch.setattr(ls_client_mod, "send_with_auth_retry", fake_send)
+    return session
+
+
+def test_ls_post_tr_default_path_unchanged(monkeypatch: pytest.MonkeyPatch) -> None:
+    client = _ls_client()
+    session = _capture_send(monkeypatch, {"rsp_cd": "00000"})
+    asyncio.run(client._post_tr(session, "t8412", "005930", {"t8412InBlock": {}}))
+    assert session.urls == [f"{client.base_url}/stock/chart"]
+
+
+def test_ls_expected_index_request_shape(monkeypatch: pytest.MonkeyPatch) -> None:
+    client = _ls_client()
+    session = _capture_send(monkeypatch, {"rsp_cd": "00000", "t1485OutBlock1": []})
+    asyncio.run(client.get_expected_index_path(session, "001", "close"))
+    asyncio.run(client.get_expected_index_path(session, "101", "open"))
+    assert session.urls == [f"{client.base_url}/indtp/market-data"] * 2
+    assert session.json_bodies[0] == {"t1485InBlock": {"upcode": "001", "gubun": "2"}, "tr_cd": "t1485"}
+    assert session.json_bodies[1] == {"t1485InBlock": {"upcode": "101", "gubun": "1"}, "tr_cd": "t1485"}
+
+
+@pytest.mark.parametrize("upcode", ["01", "0001", "00A", "\uff1001", ""])
+def test_ls_expected_index_rejects_bad_upcode(upcode: str) -> None:
+    client = _ls_client()
+    with pytest.raises(ValueError, match="three ASCII digits"):
+        asyncio.run(client.get_expected_index_path(object(), upcode, "close"))
+
+
+def test_ls_expected_index_returns_vendor_body_unchanged(monkeypatch: pytest.MonkeyPatch) -> None:
+    client = _ls_client()
+    body = {"rsp_cd": "00000", "t1485OutBlock1": [{"chetime": "152000", "jisu": "734.96"}]}
+    session = _capture_send(monkeypatch, body)
+    assert asyncio.run(client.get_expected_index_path(session, "001", "close")) == body

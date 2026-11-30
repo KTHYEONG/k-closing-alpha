@@ -1245,3 +1245,90 @@ class KiwoomApiClient:
             {"dt": base_ymd, "stk_cd": code, "amt_qty_tp": "1", "trde_tp": "0", "unit_tp": "1000"},
         )
         return data
+
+    async def get_program_trend_intraday(
+        self,
+        session: aiohttp.ClientSession,
+        *,
+        trading_date: str,
+        market_code: str,
+        exchange: str,
+        max_pages: int,
+        on_page: PageObserver | None = None,
+    ) -> list[dict[str, Any]]:
+        """Return the same-day minute program-trading rows (TR ka90005), following continuation pages.
+
+        The vendor ignores the date field for this TR and returns the current session only. Pages are
+        read while ``cont-yn`` is ``Y`` up to ``max_pages``; a truncated read is logged, not raised.
+
+        Args:
+            session: Open aiohttp session.
+            trading_date: Trading date, "YYYY-MM-DD" or "YYYYMMDD".
+            market_code: Program market code sent as mrkt_tp (for example P00101).
+            exchange: Venue selector sent as stex_tp.
+            max_pages: Continuation page limit, at least 1.
+            on_page: Optional per-page raw evidence observer.
+
+        Returns:
+            Concatenated ``prm_trde_trnsn`` rows in vendor order, overlapping pages included.
+
+        Raises:
+            RuntimeError: The vendor returned a non-zero return_code; the message names the code only.
+            RawCaptureError: Source evidence persistence failed.
+            aiohttp.ClientError: Transport failure or non-JSON reply.
+        """
+        body_date = validate_target_ymd(trading_date)
+        cont_yn, next_key = "N", ""
+        rows: list[dict[str, Any]] = []
+        in_observer = False
+        try:
+            for page_index in range(max(1, int(max_pages))):
+                started = now_seoul()
+                data, resp_headers = await self._post_tr(
+                    session,
+                    "ka90005",
+                    "/api/dostk/mrkcond",
+                    {
+                        "date": body_date,
+                        "amt_qty_tp": "1",
+                        "mrkt_tp": market_code,
+                        "min_tic_tp": "1",
+                        "stex_tp": exchange,
+                    },
+                    cont_yn=cont_yn,
+                    next_key=next_key,
+                )
+                received = now_seoul()
+                header_cont = str(resp_headers.get("cont-yn", "N") or "N")
+                header_key = str(resp_headers.get("next-key", "") or "")
+                metadata = {
+                    "vendor": "kiwoom",
+                    "endpoint": "program-trend-intraday",
+                    "cont-yn": header_cont,
+                    "next-key": header_key,
+                }
+                in_observer = True
+                if on_page is not None:
+                    on_page(dict(data), metadata, started, received, page_index, 0)
+                in_observer = False
+                return_code = data.get("return_code")
+                if return_code != 0:
+                    raise RuntimeError(f"Kiwoom ka90005 failed: return_code={return_code}")
+                rows.extend(dict(r) for r in (data.get("prm_trde_trnsn") or []))
+                cont_yn = header_cont
+                next_key = header_key
+                if cont_yn != "Y":
+                    return rows
+            logger.warning(
+                "[DATA] stage=market_context vendor=kiwoom status=TRUNCATED market=%s max_pages=%d n_rows=%d",
+                market_code,
+                int(max_pages),
+                len(rows),
+            )
+            return rows
+        except Exception as e:
+            if in_observer:
+                if isinstance(e, RawCaptureError):
+                    raise
+                raise RawCaptureError(str(e)) from e
+            raise

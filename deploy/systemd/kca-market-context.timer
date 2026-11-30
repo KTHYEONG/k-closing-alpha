@@ -1,0 +1,11 @@
+[Unit]
+Description=KCA post-close market context (Mon-Fri 15:31:00 KST)
+
+[Timer]
+OnCalendar=Mon..Fri 15:31:00 Asia/Seoul
+AccuracySec=1s
+Persistent=false
+Unit=kca-market-context.service
+
+[Install]
+WantedBy=timers.target

@@ -442,3 +442,40 @@ def test_premarket_last_sweep_must_finish_before_close() -> None:
     """The final sparse sweep cannot run past the NXT premarket close."""
     with pytest.raises(ValueError, match="must finish before the NXT premarket close"):
         CollectionSettings(COLLECTION_PREMARKET_BOOK_SPARSE_TIMES=("084500",), COLLECTION_PREMARKET_BOOK_SPARSE_SPAN_SECONDS=601)
+
+
+def test_market_context_defaults_and_comma_parsing() -> None:
+    """Defaults match the probed index and program sets; env comma strings parse like the slot lists."""
+    defaults = CollectionSettings(_env_file=None)
+    assert defaults.COLLECTION_MARKET_CONTEXT_INDEX_CODES == ("001", "301", "101")
+    assert defaults.COLLECTION_MARKET_CONTEXT_PROGRAM_MARKETS == ("P00101", "P10102")
+    assert defaults.COLLECTION_MARKET_CONTEXT_PROGRAM_MAX_PAGES == 8
+    assert defaults.COLLECTION_MARKET_CONTEXT_DEADLINE_HHMMSS == "153930"
+
+    parsed = CollectionSettings(
+        _env_file=None,
+        COLLECTION_MARKET_CONTEXT_INDEX_CODES="001, 101",
+        COLLECTION_MARKET_CONTEXT_PROGRAM_MARKETS="P00101",
+    )
+    assert parsed.COLLECTION_MARKET_CONTEXT_INDEX_CODES == ("001", "101")
+    assert parsed.COLLECTION_MARKET_CONTEXT_PROGRAM_MARKETS == ("P00101",)
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"COLLECTION_MARKET_CONTEXT_INDEX_CODES": "01"},
+        {"COLLECTION_MARKET_CONTEXT_INDEX_CODES": "001,001"},
+        {"COLLECTION_MARKET_CONTEXT_PROGRAM_MARKETS": "P00-101"},
+        {"COLLECTION_MARKET_CONTEXT_PROGRAM_MARKETS": ""},
+        {"COLLECTION_MARKET_CONTEXT_PROGRAM_MAX_PAGES": 0},
+        {"COLLECTION_MARKET_CONTEXT_PROGRAM_MAX_PAGES": 21},
+        {"COLLECTION_MARKET_CONTEXT_DEADLINE_HHMMSS": "153060"},
+        {"COLLECTION_MARKET_CONTEXT_DEADLINE_HHMMSS": "152959"},
+        {"COLLECTION_MARKET_CONTEXT_DEADLINE_HHMMSS": "154000"},
+    ],
+)
+def test_market_context_bounds_reject_invalid_values(overrides: dict[str, object]) -> None:
+    """Index codes, program markets, page budget and the 15:30-15:40 deadline window are enforced."""
+    with pytest.raises(ValueError, match="COLLECTION_MARKET_CONTEXT"):
+        CollectionSettings(_env_file=None, **overrides)

@@ -237,6 +237,23 @@ def _publish_aftermarket_manifest(store, day, run_id, *, status):
     return store.publish_manifest(manifest)
 
 
+def _publish_market_context_manifest(store, day, run_id, *, status):
+    from datetime import datetime
+
+    from src.data.capture_contracts import CaptureDataset, CaptureManifest
+
+    manifest = CaptureManifest(
+        schema_version=1,
+        context=_capture_context(day, run_id, CaptureDataset.EXPECTED_INDEX_PATH, "market-context"),
+        cohort=None,
+        completed_at=datetime.fromisoformat(f"{day}T15:40:00+09:00"),
+        entries=(),
+        artifacts=(),
+        status=status,
+    )
+    return store.publish_manifest(manifest)
+
+
 def _publish_premarket_manifest(store, day, run_id, *, status):
     from datetime import datetime
 
@@ -1684,6 +1701,7 @@ def test_audit_collection_passes_clean_when_everything_certified(tmp_path) -> No
     _publish_slow_manifest(store, day, "run-slow", status=CaptureStatus.COMPLETE)
     _publish_aftermarket_manifest(store, day, "run-aftermarket", status=CaptureStatus.COMPLETE)
     _publish_premarket_manifest(store, day, "run-premarket", status=CaptureStatus.COMPLETE)
+    _publish_market_context_manifest(store, day, "run-market-context", status=CaptureStatus.COMPLETE)
 
     # When
     issues = _audit(store, day, profile, clock, _audit_moment(day, "22:00:00"))
@@ -6298,3 +6316,54 @@ def test_run_daily_audit_archive_failure_does_not_block_ok_day(monkeypatch, tmp_
     assert sent == []
     assert "digest_archive=FAILED reason=OSError" in caplog.text
     assert _read_heartbeat(tmp_path)["severity"] == "OK"
+
+
+def _market_context_manifest(entry_statuses):
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+
+    from src.data.capture_contracts import CaptureDataset, CaptureManifest, CaptureStatus, CoverageEntry
+
+    day = "2026-09-18"
+    entries = tuple(
+        CoverageEntry(
+            symbol="001",
+            dataset=CaptureDataset.EXPECTED_INDEX_PATH,
+            venue="KRX",
+            session="regular",
+            scheduled_at=None,
+            status=status,
+            rows=0,
+            first_event_time=None,
+            last_event_time=None,
+            reason="test",
+            raw_refs=(),
+        )
+        for status in entry_statuses
+    )
+    return CaptureManifest(
+        schema_version=1,
+        context=_capture_context(day, "run-market-context", CaptureDataset.EXPECTED_INDEX_PATH, "market-context"),
+        cohort=None,
+        completed_at=datetime.fromisoformat(f"{day}T15:40:00+09:00").replace(tzinfo=ZoneInfo("Asia/Seoul")),
+        entries=entries,
+        artifacts=(),
+        status=CaptureStatus.PARTIAL,
+    )
+
+
+def test_market_context_missing_is_issue() -> None:
+    """A standard day without a market-context manifest is reported as missing."""
+    from src.tools import daily_audit
+
+    assert daily_audit._audit_market_context(()) == ["collection:market_context:0:missing"]
+
+
+def test_market_context_failed_is_issue() -> None:
+    """FAILED market-context entries are reported with their count."""
+    from src.data.capture_contracts import CaptureStatus
+    from src.tools import daily_audit
+
+    manifest = _market_context_manifest([CaptureStatus.COMPLETE, CaptureStatus.FAILED])
+
+    assert daily_audit._audit_market_context([manifest]) == ["collection:market_context:1:failed"]

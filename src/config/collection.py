@@ -216,6 +216,14 @@ class CollectionSettings(EnvSettings):
     COLLECTION_RESEARCH_ROSTER_MAX_MEMBERS: int = Field(default=400, gt=0)
     COLLECTION_POSTCLOSE_SNAPSHOT_DEADLINE_HHMMSS: str = Field(default="153900", pattern=r"^\d{6}$")
     COLLECTION_POSTCLOSE_SNAPSHOT_CONCURRENCY: int = Field(default=4, gt=0, le=16)
+    COLLECTION_MARKET_CONTEXT_INDEX_CODES: Annotated[tuple[str, ...], NoDecode] = Field(
+        default=("001", "301", "101")
+    )
+    COLLECTION_MARKET_CONTEXT_PROGRAM_MARKETS: Annotated[tuple[str, ...], NoDecode] = Field(
+        default=("P00101", "P10102")
+    )
+    COLLECTION_MARKET_CONTEXT_PROGRAM_MAX_PAGES: int = Field(default=8, gt=0, le=20)
+    COLLECTION_MARKET_CONTEXT_DEADLINE_HHMMSS: str = Field(default="153930", pattern=r"^\d{6}$")
 
     @field_validator("COLLECTION_RESEARCH_SLOTS", "COLLECTION_AUCTION_HANDOFF_SLOTS", "COLLECTION_ALTDATA_EXTRA_SLOTS", "COLLECTION_BACKFILL_SLOTS", "COLLECTION_AFTERMARKET_BOOK_SLOTS", "COLLECTION_PREMARKET_BOOK_SLOTS", mode="before")
     @classmethod
@@ -270,6 +278,36 @@ class CollectionSettings(EnvSettings):
             if not (NXT_PREMARKET_HOUR_FLOOR <= item < NXT_PREMARKET_HOUR_CEIL):
                 raise ValueError("premarket sparse times must lie inside the NXT premarket window")
             prev = item
+        return v
+
+    @field_validator("COLLECTION_MARKET_CONTEXT_INDEX_CODES", "COLLECTION_MARKET_CONTEXT_PROGRAM_MARKETS", mode="before")
+    @classmethod
+    def _parse_market_context_env(cls, v: Any) -> Any:
+        """Accept the comma spelling shared by every env loader, like the slot lists."""
+        if not isinstance(v, str):
+            return v
+        text = v.strip()
+        items = json.loads(text) if text.startswith("[") else text.split(",")
+        return tuple(str(item).strip() for item in items if str(item).strip())
+
+    @field_validator("COLLECTION_MARKET_CONTEXT_INDEX_CODES", mode="after")
+    @classmethod
+    def _check_market_context_index_codes(cls, v: tuple[str, ...]) -> tuple[str, ...]:
+        if not v or len(set(v)) != len(v):
+            raise ValueError("market context index codes must be nonempty and unique")
+        for code in v:
+            if len(code) != 3 or not code.isascii() or not code.isdecimal():
+                raise ValueError("market context index codes must be three ASCII digits")
+        return v
+
+    @field_validator("COLLECTION_MARKET_CONTEXT_PROGRAM_MARKETS", mode="after")
+    @classmethod
+    def _check_market_context_program_markets(cls, v: tuple[str, ...]) -> tuple[str, ...]:
+        if not v or len(set(v)) != len(v):
+            raise ValueError("market context program markets must be nonempty and unique")
+        for code in v:
+            if not code.isascii() or not code.isalnum():
+                raise ValueError("market context program markets must be ASCII alphanumeric")
         return v
 
     @field_validator("COLLECTION_PREMARKET_BOOK_SKIP_WINDOWS", mode="before")
@@ -352,6 +390,13 @@ class CollectionSettings(EnvSettings):
             raise ValueError("postclose snapshot deadline must be a valid HHMMSS time")
         if v >= "154000":
             raise ValueError("postclose snapshot deadline must precede the 15:40 aftermarket start")
+        return v
+
+    @field_validator("COLLECTION_MARKET_CONTEXT_DEADLINE_HHMMSS", mode="after")
+    @classmethod
+    def _check_market_context_deadline(cls, v: str) -> str:
+        if not ("153000" <= v < "154000") or int(v[2:4]) > 59 or int(v[4:6]) > 59:
+            raise ValueError("market context deadline must be a valid HHMMSS time in [153000, 154000)")
         return v
 
     @model_validator(mode="after")
