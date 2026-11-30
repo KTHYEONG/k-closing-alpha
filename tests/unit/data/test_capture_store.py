@@ -735,6 +735,81 @@ def test_complete_decision_wins_over_earlier_partial(tmp_path: Path) -> None:
     assert frame["capture_run_id"].iloc[0] == "run-late"
 
 
+def _publish_task_manifest(store: CaptureStore, run_id: str, completed: datetime, pages: int) -> CaptureManifest:
+    refs = tuple(
+        store.append_response(
+            _response(context=_context(run_id=run_id, endpoint="aftermarket"), page_index=page)
+        )
+        for page in range(pages)
+    )
+    task = CaptureManifest(
+        schema_version=1,
+        context=_context(run_id=run_id),
+        cohort=None,
+        completed_at=completed,
+        entries=(_entry(refs[0], raw_refs=refs),),
+        artifacts=(),
+        status=CaptureStatus.COMPLETE,
+    )
+    store.publish_manifest(task)
+    return task
+
+
+def test_read_cohort_ignores_corrupt_unrelated_task_evidence(tmp_path: Path) -> None:
+    store = CaptureStore(tmp_path / "capture")
+    _publish_decision(store, "run-1", START + timedelta(minutes=4))
+    task = _publish_task_manifest(store, "task-1", START + timedelta(minutes=5), pages=1)
+    raw_path = tmp_path / "capture" / task.entries[0].raw_refs[0].path
+    raw_path.write_bytes(raw_path.read_bytes() + b"\x00")
+    cutoff = START + timedelta(minutes=6)
+    assert store.read_cohort("2026-09-17", available_by=cutoff).cohort_id == _cohort().cohort_id
+    with pytest.raises(ValueError, match="hash-inconsistent"):
+        store.read_manifests("2026-09-17")
+
+
+def test_read_cohort_still_verifies_chosen_manifest_evidence(tmp_path: Path) -> None:
+    store = CaptureStore(tmp_path / "capture")
+    completed = START + timedelta(minutes=4)
+    _publish_decision(store, "run-1", completed)
+    raw_path = tmp_path / "capture" / "raw/2026-09-17/kis/PRICE/price/run-1/005930-p0000-a00.json.zst"
+    raw_path.write_bytes(raw_path.read_bytes() + b"\x00")
+    with pytest.raises(ValueError, match="hash-inconsistent"):
+        store.read_cohort("2026-09-17", available_by=completed + timedelta(minutes=1))
+
+
+def test_read_cohort_rejects_structurally_invalid_unrelated_manifest(tmp_path: Path) -> None:
+    store = CaptureStore(tmp_path / "capture")
+    completed = START + timedelta(minutes=4)
+    _publish_decision(store, "run-1", completed)
+    junk_dir = tmp_path / "capture" / "manifests/2026-09-17/junk"
+    junk_dir.mkdir(parents=True)
+    (junk_dir / "manifest-complete.json").write_bytes(b"\x00\x01 not json")
+    with pytest.raises(ValueError, match="unreadable manifest evidence"):
+        store.read_cohort("2026-09-17", available_by=completed + timedelta(minutes=1))
+
+
+def test_read_cohort_skips_hashing_unchosen_manifests(tmp_path: Path, monkeypatch: Any) -> None:
+    store = CaptureStore(tmp_path / "capture")
+    completed = START + timedelta(minutes=4)
+    _publish_decision(store, "run-1", completed)
+    _publish_task_manifest(store, "task-1", completed + timedelta(minutes=1), pages=3)
+    chosen = next(m for m in store.read_manifests("2026-09-17") if m.cohort is not None)
+    expected = {ref.path for ref in chosen.artifacts} | {
+        ref.path for entry in chosen.entries for ref in entry.raw_refs
+    }
+    checked: list[str] = []
+    original = store._check_ref
+
+    def _spy(ref: Any) -> bytes:
+        checked.append(ref.path)
+        return original(ref)
+
+    monkeypatch.setattr(store, "_check_ref", _spy)
+    store.read_cohort("2026-09-17", available_by=completed + timedelta(minutes=5))
+    assert set(checked) == expected
+    assert not any("aftermarket" in path for path in checked)
+
+
 def test_resolve_capture_root_profile_override_wins(tmp_path: Path) -> None:
     from src import settings as app_settings
     from src.config.collection import CollectionSettings

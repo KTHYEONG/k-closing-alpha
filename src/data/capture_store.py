@@ -375,19 +375,7 @@ class CaptureStore:
             raise ValueError("available_by must be an aware cutoff")
         return available_by
 
-    def read_manifests(self, snapshot_date: str) -> tuple[CaptureManifest, ...]:
-        """Expose verified owner-local task states for coverage auditing.
-
-        Args:
-            snapshot_date: Market date whose artifacts must be checked.
-
-        Returns:
-            Validated manifests ordered by completion time and run identity.
-
-        Raises:
-            ValueError: Existing evidence is unreadable or hash-inconsistent.
-            OSError: The store cannot be read.
-        """
+    def _load_manifests(self, snapshot_date: str) -> tuple[CaptureManifest, ...]:
         day = date.fromisoformat(snapshot_date)
         day_dir = self._root / "manifests" / day.isoformat()
         if not day_dir.exists():
@@ -402,10 +390,27 @@ class CaptureStore:
                 manifest = CaptureManifest.model_validate(raw)
             except ValueError as exc:
                 raise ValueError(f"invalid manifest evidence: {path.name!r}") from exc
-            self._verify_manifest_refs(manifest)
             found.append(manifest)
         found.sort(key=lambda item: (item.completed_at, item.context.run_id))
         return tuple(found)
+
+    def read_manifests(self, snapshot_date: str) -> tuple[CaptureManifest, ...]:
+        """Expose verified owner-local task states for coverage auditing.
+
+        Args:
+            snapshot_date: Market date whose artifacts must be checked.
+
+        Returns:
+            Validated manifests ordered by completion time and run identity.
+
+        Raises:
+            ValueError: Existing evidence is unreadable or hash-inconsistent.
+            OSError: The store cannot be read.
+        """
+        found = self._load_manifests(snapshot_date)
+        for manifest in found:
+            self._verify_manifest_refs(manifest)
+        return found
 
     def _select_decision(
         self, snapshot_date: str, available_by: datetime, run_id: str | None
@@ -501,12 +506,13 @@ class CaptureStore:
 
         Raises:
             FileNotFoundError: The requested date has no qualifying cohort.
-            ValueError: Persisted identity or references are inconsistent.
+            ValueError: A manifest of the day is unreadable or invalid, or the chosen
+                manifest's references are inconsistent.
         """
         cutoff = self._cutoff(available_by)
         qualifying = [
             item
-            for item in self.read_manifests(snapshot_date)
+            for item in self._load_manifests(snapshot_date)
             if item.status in (CaptureStatus.COMPLETE, CaptureStatus.PARTIAL)
             and item.completed_at <= cutoff
             and item.cohort is not None
@@ -514,6 +520,7 @@ class CaptureStore:
         if not qualifying:
             raise FileNotFoundError(f"no qualifying cohort: {snapshot_date!r}")
         chosen = max(qualifying, key=lambda item: (item.completed_at, item.context.run_id))
+        self._verify_manifest_refs(chosen)
         cohort = chosen.cohort
         assert cohort is not None
         return cohort
