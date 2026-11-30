@@ -51,8 +51,8 @@ def at(d, hms):
     return datetime.combine(d, datetime.strptime(hms, "%H:%M:%S").time(), KST)
 def sh(cmd, timeout=120):
     return subprocess.run(cmd, capture_output=True, text=True, timeout=timeout).stdout
-def jr(units, since, until=None, pat=None):
-    cmd = ["journalctl", "--user", "--no-pager", "-o", "cat", "--since", since.astimezone(UTC).strftime("%F %T UTC")]
+def jr(units, since, until=None, pat=None, fmt="cat"):
+    cmd = ["journalctl", "--user", "--no-pager", "-o", fmt, "--since", since.astimezone(UTC).strftime("%F %T UTC")]
     for u in units if isinstance(units, (list, tuple)) else [units]:
         cmd += ["-u", u if u.endswith(".service") or "*" in u else f"kca-{u}.service"]
     if until:
@@ -643,13 +643,21 @@ if W == "N":
             last_day=r.get("days_checked", ["-"])[-1], needs=r.get("needs"), expiring=n(r.get("expiring_needs")), expired=n(r.get("expired")), expired_recoverable=n(r.get("expired_recoverable")), unresolved=n(r.get("unresolved")), disk_guard=r.get("disk_guard"))
     @check("C17")
     def _():
-        # Scan cost grows with the 30-day need window (17.6 min 11-12, 19.6 min 11-13); the walk deadline is 21:15 and an overrun exits 0.
+        # Scan is timed from unit start: the unit waits for the evening archive (After=), and a zero-walk run exits 0 with every need unprocessed.
         L = jr("tape-sweep", at(D, "20:30:00"), at(D, "23:59:59"), pat=r"stage=(tape_universe|tape_sweep_report)|stage=tape_sweep status=NOOP|status=DEADLINE")
         ts = lambda l: datetime.strptime(l[:19], "%Y-%m-%d %H:%M:%S").replace(tzinfo=KST)
+        S = jr("tape-sweep", at(D, "20:30:00"), at(D, "23:59:59"), pat=r"Starting kca-tape-sweep\.service", fmt="short-iso")
+        start = datetime.fromisoformat(S[-1].split()[0]) if S else None
+        wait = round((start - at(D, "20:35:00")).total_seconds() / 60, 1) if start else None
         uni = [l for l in L if "stage=tape_universe" in l]; rep = [l for l in L if "stage=tape_sweep_report" in l or "status=NOOP" in l]
-        scan = round((ts(uni[-1]) - at(D, "20:35:00")).total_seconds() / 60, 1) if uni else None
+        scan = round((ts(uni[-1]) - start).total_seconds() / 60, 1) if uni and start else None
         end = ts(rep[-1]) if rep else None; dl = sum("status=DEADLINE" in l for l in L)
-        out("C17", lv(end is None, scan is None or scan > 30 or dl > 0 or end > at(D, "21:10:00")), scan_min=scan, finished=f"{end:%H:%M}" if end else "-", deadline=dl)
+        last = rep[-1] if rep else ""
+        noop = "status=NOOP" in last
+        needs = 0 if noop else (int(m.group(1)) if (m := re.search(r"needs=(\d+)", last)) else None)
+        pages = 0 if noop else (int(m.group(1)) if (m := re.search(r"pages=(\d+)", last)) else None)
+        out("C17", lv(end is None or bool(needs and needs > 0 and pages == 0), scan is None or scan > 30 or dl > 0 or end is None or end > at(D, "21:10:00")),
+            scan_min=scan, wait_min=wait, finished=f"{end:%H:%M}" if end else "-", deadline=dl, needs=needs, pages=pages)
     if not shifted(D):
         c_complete(D)
         q_partitions(D)

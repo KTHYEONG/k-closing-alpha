@@ -24,7 +24,7 @@
 | C04 | COLLECT | Evening archive, 7 streams (regular/krx_after/nxt_after bars+ticks, nxt_pre bars): each manifest complete, or a ticks PARTIAL healed by a complete `tape-<D>-<session>-publish` | N (M) | 21:15 | P1 |
 | C07 | COLLECT | EOD panel: `price_ingest OK`, `panel_max_date == expected_panel_date == P`, `stale_panel=false` | O | 09:50 | P1 |
 | C08 | COLLECT | Tape sweep report covers D, `expiring_needs=0 expired=0 expired_recoverable=0 disk_guard=false` (Kiwoom tape depth 30 d) | N | 21:15 | P1 |
-| C17 | COLLECT | Tape sweep runtime: need scan (20:35 → last `stage=tape_universe`) ≤ 30 min, report by 21:10, no `status=DEADLINE` (walk deadline 21:15; an overrun exits 0 and is otherwise invisible); trend 17.6 min 11-12, 19.6 min 11-13 | N | 21:15 | P2 |
+| C17 | COLLECT | Tape sweep need scan (unit `Starting` → last `stage=tape_universe`) ≤ 30 min, report by 21:10, no `status=DEADLINE`; FAIL when no report or `needs>0 pages=0` (deadline hit before any walk; exits 0); `wait_min` = archive-induced start delay after 20:35, informational | N | 21:15 | P2 |
 | C11 | STORE | All 8 completeness keys True (`archive close_confirmed decision paper_entry paper_exit minute_bars intraday_complete price_history_fresh`) | N (M) | 21:50 | P1 |
 | Q08 | STORE | Non-empty partitions for D: 1m `regular nxt_premarket nxt_aftermarket krx_aftermarket`, ticks `regular krx_aftermarket nxt_aftermarket`, `orderbook/aftermarket` | N (M) | 21:15 | P1 |
 | Q01 | STORE | `archive.parquet` D: rows>0, unique symbols, 0 nulls, confirmed share ≥0.9, OHLC/등락률 consistent, 0 causality violations | E | 15:45 | P0 |
