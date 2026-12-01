@@ -1214,6 +1214,27 @@ class KiwoomApiClient:
             kept.append(dict(r))
         return {"rt_cd": "0", "output2": kept, "vendor": "kiwoom"}
 
+    async def get_krx_minute_chart(self, session: aiohttp.ClientSession, code: str, target_date: str) -> BrokerPayload:
+        """Return one ka10080 page of KRX-only 1m bars for target_date; the caller cuts the clock window."""
+        ymd = str(target_date).replace("-", "")
+        krx_code = str(code).split("_")[0].zfill(6)
+        try:
+            data, _headers = await self._post_tr(
+                session,
+                "ka10080",
+                "/api/dostk/chart",
+                {"stk_cd": krx_code, "base_dt": ymd, "tic_scope": "1", "upd_stkpc_tp": "0"},
+            )
+        except Exception as e:
+            reason = type(e).__name__
+            logger.warning("Kiwoom KRX minute chart failed code=%s: %s", code, reason)
+            return {"rt_cd": "1", "msg1": reason, "output2": [], "vendor": "kiwoom"}
+        if data.get("return_code") != 0:
+            return {"rt_cd": "1", "msg1": str(data.get("return_msg", "")), "output2": [], "vendor": "kiwoom"}
+        rows = data.get("stk_min_pole_chart_qry") or []
+        kept = [dict(r) for r in rows if str(r.get("cntr_tm", "")).startswith(ymd)]
+        return {"rt_cd": "0", "output2": kept, "vendor": "kiwoom"}
+
     async def get_investor_institution_daily(
         self,
         session: aiohttp.ClientSession,

@@ -1,10 +1,12 @@
-"""Decision-session 1m bars from Toss for the 15:20 PIT-CORE path features."""
+"""Decision-session 1m bars for the 15:20 PIT-CORE path features, gated by KRX volume basis."""
 
 from __future__ import annotations
 
 import asyncio
 import logging
-from collections.abc import Callable, Sequence
+import math
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -13,38 +15,62 @@ import aiohttp
 import pandas as pd
 
 from src import settings
-from src.api.toss.client import TossApiClient
-from src.backfill.intraday.toss_regular import (
-    TOSS_REGULAR_FIRST_LABEL_HHMMSS,
-    _extract_candles,
-    _parse_toss_label,
-    _redacted_error,
-)
-from src.config.market_session import DECISION_WINDOW_START_HHMMSS
+from src.config.market_session import DECISION_BARS_FETCH_DEADLINE_HHMMSS, DECISION_WINDOW_START_HHMMSS
 from src.data.capture_contracts import SEOUL
+from src.data.intraday_schema import normalize_bar_frame
 from src.data.io_utils import atomic_write_parquet
-from src.ml.pit_core_features import bar_end_minutes
+from src.ml.pit_core_features import DECISION_MIN, SESSION_OPEN_MIN, bar_end_minutes
 
 logger = logging.getLogger(__name__)
 
 DECISION_BARS_DIRNAME: str = "decision_bars"
-TOSS_DECISION_PAGE_COUNT: int = 200
-TOSS_DECISION_MAX_PAGES: int = 3
 DECISION_BARS_COLUMNS: tuple[str, ...] = (
-    "symbol", "end_min", "open", "high", "low", "close", "volume", "vendor", "fetched_at",
+    "symbol", "end_min", "open", "high", "low", "close", "volume", "vendor", "fetched_at", "volume_ratio", "accepted",
 )  # fmt: skip
 
-_FIRST_PAGE_BEFORE_HMS: str = "15:21:00"
-_TOSS_VENDOR: str = "toss"
+_WINDOW_COLUMNS: tuple[str, ...] = ("symbol", "end_min", "open", "high", "low", "close", "volume", "vendor")
+_CHAIN_VENDORS: frozenset[str] = frozenset({"kiwoom", "dbsec"})
+_CANCEL_UNWIND_SECONDS: float = 1.0
+
+
+@dataclass(frozen=True)
+class DecisionBarsConfig:
+    vendor_chain: tuple[str, ...] = ("kiwoom", "dbsec")
+    volume_ratio_min: float = 0.99
+    volume_ratio_max: float = 1.005
+    volume_ratio_complete: float = 0.999
+    fallback_reserve_seconds: float = 90.0
+
+    def __post_init__(self) -> None:
+        if (
+            not self.vendor_chain
+            or len(set(self.vendor_chain)) != len(self.vendor_chain)
+            or not set(self.vendor_chain) <= _CHAIN_VENDORS
+        ):
+            raise ValueError(f"vendor_chain must be a non-empty duplicate-free subset of {sorted(_CHAIN_VENDORS)}")
+        if not 0 < self.volume_ratio_min <= self.volume_ratio_complete <= 1 <= self.volume_ratio_max:
+            raise ValueError("volume ratio bounds must satisfy 0 < min <= complete <= 1 <= max")
+        if not math.isfinite(self.fallback_reserve_seconds) or self.fallback_reserve_seconds <= 0:
+            raise ValueError("fallback_reserve_seconds must be finite and positive")
+
+
+DEFAULT_DECISION_BARS_CONFIG: DecisionBarsConfig = DecisionBarsConfig()
+
+
+@dataclass(frozen=True)
+class _Attempt:
+    vendor: str
+    verdict: str
+    ratio: float
+    window: pd.DataFrame
 
 
 def _seoul_now() -> datetime:
     return datetime.now(SEOUL)
 
 
-def _to_frame(rows: list[dict[str, Any]]) -> pd.DataFrame:
-    frame = pd.DataFrame(rows, columns=list(DECISION_BARS_COLUMNS))
-    return frame.astype(
+def _empty_window() -> pd.DataFrame:
+    return pd.DataFrame(columns=list(_WINDOW_COLUMNS)).astype(
         {
             "symbol": str,
             "end_min": "int64",
@@ -58,92 +84,201 @@ def _to_frame(rows: list[dict[str, Any]]) -> pd.DataFrame:
     )
 
 
-async def _walk_symbol(
-    client: Any, session: aiohttp.ClientSession, code: str, decision_date: pd.Timestamp
-) -> list[dict[str, Any]]:
-    day = decision_date.strftime("%Y-%m-%d")
-    before = f"{day}T{_FIRST_PAGE_BEFORE_HMS}+09:00"
-    raw: list[dict[str, Any]] = []
-    for _ in range(TOSS_DECISION_MAX_PAGES):
-        payload = await client.get_candles(
-            session, code, interval="1m", count=TOSS_DECISION_PAGE_COUNT, before=before, adjusted=False
-        )
-        candles = _extract_candles(payload)
-        if candles is None:
-            raise ValueError("toss candles payload is malformed")
-        if not candles:
-            break
-        labelled = [(c, _parse_toss_label(str(c.get("timestamp", "")))) for c in candles]
-        for candle, (_, label_day, hhmmss) in labelled:
-            if label_day == day and TOSS_REGULAR_FIRST_LABEL_HHMMSS <= hhmmss <= DECISION_WINDOW_START_HHMMSS:
-                raw.append({**candle, "hhmmss": int(hhmmss)})
-        if any(label_day < day for _, (_, label_day, _) in labelled):
-            break
-        oldest_candle, _ = min(labelled, key=lambda item: item[1][0])
-        before = str(oldest_candle["timestamp"])
-    return raw
+def _empty_frame() -> pd.DataFrame:
+    return _empty_window().assign(
+        fetched_at=pd.Series(dtype=object),
+        volume_ratio=pd.Series(dtype=float),
+        accepted=pd.Series(dtype=bool),
+    )[list(DECISION_BARS_COLUMNS)]
 
 
-def _symbol_frame(code: str, raw: list[dict[str, Any]], fetched_at: datetime) -> pd.DataFrame:
-    if not raw:
-        return _to_frame([])
-    hhmmss = [int(r["hhmmss"]) for r in raw]
-    end_min = bar_end_minutes(pd.Series(hhmmss, dtype="int64"), pd.Series([_TOSS_VENDOR] * len(raw)))
-    frame = pd.DataFrame(
+def evaluate_bar_basis(
+    bars: pd.DataFrame, reference_volume: float | None, *, config: DecisionBarsConfig
+) -> tuple[str, float]:
+    """Return the basis verdict and volume ratio for one symbol's traded decision-window bars."""
+    if bars.empty:
+        return "no_bars", math.nan
+    if not (bars[["open", "high", "low", "close"]] > 0).to_numpy().all():
+        return "invalid_price", math.nan
+    if reference_volume is None or not math.isfinite(reference_volume) or reference_volume <= 0:
+        return "reference_unavailable", math.nan
+    ratio = float(bars["volume"].sum()) / float(reference_volume)
+    if ratio > config.volume_ratio_max:
+        return "over_reference", ratio
+    if ratio < config.volume_ratio_min:
+        return "short", ratio
+    if int(bars["end_min"].max()) < DECISION_MIN and ratio < config.volume_ratio_complete:
+        return "stale_tail", ratio
+    return "ok", ratio
+
+
+def _window_bars(payload: Mapping[str, Any], vendor: str, decision_date: pd.Timestamp, code: str) -> pd.DataFrame:
+    if payload.get("rt_cd") != "0":
+        return _empty_window()
+    rows = payload.get("output2") or []
+    if not rows:
+        return _empty_window()
+    canon = normalize_bar_frame(pd.DataFrame(rows), vendor, decision_date.strftime("%Y-%m-%d"), code)
+    if canon.empty:
+        return _empty_window()
+    end_min = bar_end_minutes(canon["ts_hms"], canon["vendor"])
+    keep = (canon["volume"].to_numpy(dtype=float) > 0) & (end_min > SESSION_OPEN_MIN) & (end_min <= DECISION_MIN)
+    if not keep.any():
+        return _empty_window()
+    window = pd.DataFrame(
         {
             "symbol": code,
-            "end_min": end_min,
-            "open": [float(r["openPrice"]) for r in raw],
-            "high": [float(r["highPrice"]) for r in raw],
-            "low": [float(r["lowPrice"]) for r in raw],
-            "close": [float(r["closePrice"]) for r in raw],
-            "volume": [float(r["volume"]) for r in raw],
-            "vendor": _TOSS_VENDOR,
-            "fetched_at": fetched_at,
+            "end_min": end_min[keep].astype("int64"),
+            "open": canon["open"].to_numpy(dtype=float)[keep],
+            "high": canon["high"].to_numpy(dtype=float)[keep],
+            "low": canon["low"].to_numpy(dtype=float)[keep],
+            "close": canon["close"].to_numpy(dtype=float)[keep],
+            "volume": canon["volume"].to_numpy(dtype=float)[keep],
+            "vendor": vendor,
         }
     )
-    return frame.drop_duplicates(subset="end_min", keep="first").sort_values("end_min").reset_index(drop=True)
+    return window.sort_values("end_min", kind="stable").drop_duplicates("end_min", keep="first").reset_index(drop=True)
 
 
-async def _fetch_one(
+async def _request(client: Any, vendor: str, session: aiohttp.ClientSession, code: str, ymd: str) -> Mapping[str, Any]:
+    payload: Mapping[str, Any]
+    if vendor == "kiwoom":
+        payload = await client.get_krx_minute_chart(session, code, ymd)
+    else:
+        payload = await client.get_minute_chart(session, code, ymd)
+    return payload
+
+
+async def _stage_symbol(
     client: Any,
+    vendor: str,
     session: aiohttp.ClientSession,
-    symbol: str,
+    code: str,
     decision_date: pd.Timestamp,
-    fetched_at: datetime,
-) -> pd.DataFrame:
-    code = str(symbol).zfill(6)
+    reference: float | None,
+    config: DecisionBarsConfig,
+) -> _Attempt:
     try:
-        raw = await _walk_symbol(client, session, code, decision_date)
+        payload = await _request(client, vendor, session, code, decision_date.strftime("%Y%m%d"))
+        window = _window_bars(payload, vendor, decision_date, code)
     except Exception as exc:
         logger.warning(
-            "[DATA] stage=decision_bars symbol=%s status=FAILED reason=%s", code, _redacted_error(exc)
+            "[DATA] stage=decision_bars symbol=%s vendor=%s status=FAILED reason=%s",
+            code,
+            vendor,
+            type(exc).__name__,
         )
-        return _to_frame([])
-    return _symbol_frame(code, raw, fetched_at)
+        window = _empty_window()
+    verdict, ratio = evaluate_bar_basis(window, reference, config=config)
+    return _Attempt(vendor=vendor, verdict=verdict, ratio=ratio, window=window)
+
+
+def _stamp(window: pd.DataFrame, fetched_at: datetime, ratio: float, accepted: bool) -> pd.DataFrame:
+    return window.assign(fetched_at=fetched_at, volume_ratio=ratio, accepted=accepted)[list(DECISION_BARS_COLUMNS)]
 
 
 async def fetch_decision_bars(
-    client: Any,
+    clients: Mapping[str, Any],
     session: aiohttp.ClientSession,
     symbols: Sequence[str],
     decision_date: pd.Timestamp,
     *,
+    reference_volume: Mapping[str, float],
+    config: DecisionBarsConfig = DEFAULT_DECISION_BARS_CONFIG,
     now_fn: Callable[[], datetime] | None = None,
 ) -> pd.DataFrame:
-    """Return decision-date regular-session 1m bars ending at or before 15:20 for each symbol.
+    """Return decision-date bars ending at or before 15:20, one vendor per symbol, each stamped with its basis gate.
 
     Raises:
         ValueError: When the clock is not on decision_date or before 15:20:00 (the 15:20 bar is not final).
     """
-    now = (now_fn or _seoul_now)()
+    clock = now_fn or _seoul_now
+    now = clock()
     if now.date() != pd.Timestamp(decision_date).date():
         raise ValueError(f"clock {now.date()} is not on decision date {pd.Timestamp(decision_date).date()}")
     if now.strftime("%H%M%S") < DECISION_WINDOW_START_HHMMSS:
         raise ValueError("15:20 bar is not final yet")
-    frames = await asyncio.gather(*(_fetch_one(client, session, s, decision_date, now) for s in symbols))
+
+    deadline_hms = datetime.strptime(DECISION_BARS_FETCH_DEADLINE_HHMMSS, "%H%M%S").time()
+    deadline = now.replace(hour=deadline_hms.hour, minute=deadline_hms.minute, second=deadline_hms.second, microsecond=0)
+    day = pd.Timestamp(decision_date)
+    codes = list(dict.fromkeys(str(s).zfill(6) for s in symbols))
+
+    accepted: dict[str, _Attempt] = {}
+    rejected: dict[str, _Attempt] = {}
+    last_attempt: dict[str, _Attempt] = {}
+    deadline_hit = False
+    present = [vendor for vendor in config.vendor_chain if vendor in clients]
+    for index, vendor in enumerate(present):
+        later = len(present) - index - 1
+        pending = [code for code in codes if code not in accepted]
+        if not pending:
+            break
+        remaining = (deadline - clock()).total_seconds()
+        if remaining <= 0:
+            deadline_hit = True
+            break
+        stage_wait = (
+            remaining
+            if later == 0
+            else max(remaining - config.fallback_reserve_seconds * later, remaining / (later + 1))
+        )
+        tasks = {
+            code: asyncio.ensure_future(
+                _stage_symbol(clients[vendor], vendor, session, code, day, reference_volume.get(code), config)
+            )
+            for code in pending
+        }
+        done, not_done = await asyncio.wait(tasks.values(), timeout=stage_wait)
+        for task in not_done:
+            task.cancel()
+        if not_done:
+            deadline_hit = True
+            await asyncio.wait(not_done, timeout=_CANCEL_UNWIND_SECONDS)
+        for code, task in tasks.items():
+            if task not in done:
+                continue
+            attempt = task.result()
+            last_attempt[code] = attempt
+            if attempt.verdict == "ok":
+                accepted[code] = attempt
+            elif not attempt.window.empty:
+                rejected[code] = attempt
+
+    fetched_at = now
+    frames: list[pd.DataFrame] = []
+    for code in codes:
+        if code in accepted:
+            attempt = accepted[code]
+            frames.append(_stamp(attempt.window, fetched_at, attempt.ratio, True))
+        elif code in rejected:
+            attempt = rejected[code]
+            frames.append(_stamp(attempt.window, fetched_at, attempt.ratio, False))
+        if code not in accepted:
+            verdict, ratio = (
+                (last_attempt[code].verdict, last_attempt[code].ratio) if code in last_attempt else ("not_fetched", math.nan)
+            )
+            logger.warning(
+                "[DATA] stage=decision_bars symbol=%s status=UNVERIFIED verdict=%s volume_ratio=%r",
+                code,
+                verdict,
+                float(ratio),
+            )
+
+    by_vendor = ",".join(
+        f"{vendor}:{sum(1 for a in accepted.values() if a.vendor == vendor)}" for vendor in config.vendor_chain
+    )
+    logger.info(
+        "[DATA] stage=decision_bars_gate date=%s requested=%d accepted=%d by_vendor=%s rejected=%d deadline_hit=%s",
+        day.strftime("%Y-%m-%d"),
+        len(codes),
+        len(accepted),
+        by_vendor,
+        sum(1 for code in rejected if code not in accepted),
+        deadline_hit,
+    )
     if not frames:
-        return _to_frame([])
+        return _empty_frame()
     return pd.concat(frames, ignore_index=True)
 
 
@@ -156,9 +291,17 @@ def persist_decision_bars(decision_date: pd.Timestamp, bars: pd.DataFrame, *, ro
     return path
 
 
-def build_decision_bars_client() -> Any:
-    """Return a Toss client for decision-session bars; raises ValueError when no app key is configured."""
-    client = TossApiClient()
-    if not client.app_key:
-        raise ValueError("Toss app key is not configured")
-    return client
+def build_decision_bars_clients(config: DecisionBarsConfig = DEFAULT_DECISION_BARS_CONFIG) -> dict[str, Any]:
+    """Return a client per chain vendor that has an app key; raises ValueError when none is configured."""
+    from src.api.dbsec.client import DbsecApiClient
+    from src.api.kiwoom.client import KiwoomApiClient
+
+    factories = {"kiwoom": KiwoomApiClient, "dbsec": DbsecApiClient}
+    clients: dict[str, Any] = {}
+    for vendor in config.vendor_chain:
+        client = factories[vendor]()
+        if client.app_key:
+            clients[vendor] = client
+    if not clients:
+        raise ValueError("no decision-bar vendor app key is configured")
+    return clients

@@ -2,7 +2,7 @@ import asyncio
 import functools
 import logging
 import subprocess
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from datetime import date, datetime
 from pathlib import Path
 from typing import Any
@@ -239,17 +239,21 @@ def validate_index_inputs(wide: pd.DataFrame) -> None:
         raise ValueError(f"index value invalid: v_kospi non-finite or <= 0 n_bad={bad_value} n_rows={len(wide)}")
 
 
-def fetch_pool_decision_bars(symbols: list[str], decision_date: pd.Timestamp) -> pd.DataFrame:
+def fetch_pool_decision_bars(
+    symbols: list[str], decision_date: pd.Timestamp, reference_volume: Mapping[str, float]
+) -> pd.DataFrame:
     """Fetch the 15:20 decision-session bars for the rank pool over one HTTP session."""
     import aiohttp
 
-    from src.daily.decision_bars import build_decision_bars_client, fetch_decision_bars
+    from src.daily.decision_bars import build_decision_bars_clients, fetch_decision_bars
 
-    client = build_decision_bars_client()
+    clients = build_decision_bars_clients()
 
     async def _run() -> pd.DataFrame:
         async with aiohttp.ClientSession() as session:
-            return await fetch_decision_bars(client, session, symbols, decision_date)
+            return await fetch_decision_bars(
+                clients, session, symbols, decision_date, reference_volume=reference_volume
+            )
 
     return asyncio.run(_run())
 
@@ -271,7 +275,7 @@ def run_topk_ranker_sleeve(decision_date: pd.Timestamp, *, on_failure: Callable[
     """
     try:
         from src.ml import topk_history_features
-        from src.ml.pit_core_features import CORE_HISTORY_COLUMNS
+        from src.ml.pit_core_features import CORE_HISTORY_COLUMNS, PIT_CORE_PATH_FEATURES
         from src.ml.topk_contract import (
             PIT_CORE_EXTRA_FEATURE_COLS,
             TOPK_RANKER_BUNDLE_DIR,
@@ -291,17 +295,30 @@ def run_topk_ranker_sleeve(decision_date: pd.Timestamp, *, on_failure: Callable[
         if set(bundle.get("feature_cols", [])) & (set(topk_history_features.TOPK_HISTORY_FEATURE_COLS) | set(topk_history_features.TOPK_FLOW_FEATURE_COLS)):
             price_history = topk_history_features.load_serving_price_history(decision_date)
         features_df = build_topk_ranker_features(wide, decision_date, price_history=price_history)
-        if set(bundle.get("feature_cols", [])) & set(PIT_CORE_EXTRA_FEATURE_COLS):
+        pit_core_branch = bool(set(bundle.get("feature_cols", [])) & set(PIT_CORE_EXTRA_FEATURE_COLS))
+        if pit_core_branch:
             core_history = topk_history_features.load_serving_price_history(decision_date, columns=CORE_HISTORY_COLUMNS)
-            bars = fetch_pool_decision_bars(wide["종목코드"].astype(str).tolist(), decision_date)
-            try:
-                from src.daily.decision_bars import persist_decision_bars
+            codes = wide["종목코드"].astype(str)
+            volumes = pd.to_numeric(wide["거래량"], errors="coerce").astype(float)
+            reference_volume = dict(zip(codes, volumes, strict=True))
+            bars = fetch_pool_decision_bars(codes.tolist(), decision_date, reference_volume)
+            # an empty rerun (e.g. past the fetch deadline) must not replace the day's audit evidence
+            if not bars.empty:
+                try:
+                    from src.daily.decision_bars import persist_decision_bars
 
-                persist_decision_bars(decision_date, bars)
-            except OSError as exc:
-                logger.warning("[DATA] stage=decision_bars status=PERSIST_FAILED reason=%s", type(exc).__name__)
-            features_df = attach_pit_core_features(features_df, bars=bars, history=core_history)
+                    persist_decision_bars(decision_date, bars)
+                except OSError as exc:
+                    logger.warning("[DATA] stage=decision_bars status=PERSIST_FAILED reason=%s", type(exc).__name__)
+            accepted_bars = bars[bars["accepted"]]
+            features_df = attach_pit_core_features(features_df, bars=accepted_bars, history=core_history)
         features_df["admitted"] = wide["admitted"].to_numpy()
+        if pit_core_branch:
+            verified_vendor = dict(zip(accepted_bars["symbol"], accepted_bars["vendor"]))
+            features_df["decision_bar_vendor"] = features_df["symbol"].map(verified_vendor).fillna("")
+            features_df["decision_bar_accepted"] = features_df["symbol"].isin(verified_vendor)
+            path_finite = np.isfinite(features_df[list(PIT_CORE_PATH_FEATURES)].to_numpy(dtype=float)).all(axis=1)
+            features_df["admitted"] = features_df["admitted"] & features_df["decision_bar_accepted"] & path_finite
         if "top_k" not in bundle:
             raise ValueError("bundle is missing the certified top_k")
         picks = select_topk_equal_weight(features_df, bundle, top_k=int(bundle["top_k"]))
@@ -311,22 +328,29 @@ def run_topk_ranker_sleeve(decision_date: pd.Timestamp, *, on_failure: Callable[
         picks["name"] = picks["symbol"].map(name_map)
         model_version = bundle_model_version(bundle)
         picks["model_version"] = model_version
-        if "capture_run_id" in wide.columns:
-            picks["capture_run_id"] = str(wide["capture_run_id"].iloc[0])
-        if "cohort_id" in wide.columns:
-            picks["cohort_id"] = str(wide["cohort_id"].iloc[0])
+        capture_run_id = str(wide["capture_run_id"].iloc[0]) if "capture_run_id" in wide.columns else None
+        cohort_id = str(wide["cohort_id"].iloc[0]) if "cohort_id" in wide.columns else None
+        input_available_at = (
+            pd.to_datetime(wide["feature_available_timestamp"]).max()
+            if "feature_available_timestamp" in wide.columns
+            else None
+        )
+        if capture_run_id is not None:
+            picks["capture_run_id"] = capture_run_id
+        if cohort_id is not None:
+            picks["cohort_id"] = cohort_id
         picks["inference_started_at"] = inference_started_at
-        if "feature_available_timestamp" in wide.columns:
-            picks["input_available_at"] = pd.to_datetime(wide["feature_available_timestamp"]).max()
+        if input_available_at is not None:
+            picks["input_available_at"] = input_available_at
         if on_rank_pool is not None:
             pool = build_rank_pool_frame(score_topk_candidates(features_df, bundle), picks, name_map, model_version)
-            if "capture_run_id" in picks.columns:
-                pool["capture_run_id"] = picks["capture_run_id"].iloc[0]
-            if "cohort_id" in picks.columns:
-                pool["cohort_id"] = picks["cohort_id"].iloc[0]
+            if capture_run_id is not None:
+                pool["capture_run_id"] = capture_run_id
+            if cohort_id is not None:
+                pool["cohort_id"] = cohort_id
             pool["inference_started_at"] = inference_started_at
-            if "input_available_at" in picks.columns:
-                pool["input_available_at"] = picks["input_available_at"].iloc[0]
+            if input_available_at is not None:
+                pool["input_available_at"] = input_available_at
             on_rank_pool(pool)
         return picks
     except (FileNotFoundError, ValueError) as exc:

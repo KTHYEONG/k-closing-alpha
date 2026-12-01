@@ -1702,7 +1702,7 @@ def _core_history(symbols: list[str]) -> pd.DataFrame:
     return pd.concat(frames, ignore_index=True)[list(CORE_HISTORY_COLUMNS)]
 
 
-def _pool_bars(symbols: list[str]) -> pd.DataFrame:
+def _pool_bars(symbols: list[str], *, unverified: tuple[str, ...] = ()) -> pd.DataFrame:
     from src.daily.decision_bars import DECISION_BARS_COLUMNS
 
     rng = np.random.default_rng(13)
@@ -1710,6 +1710,7 @@ def _pool_bars(symbols: list[str]) -> pd.DataFrame:
     frames = []
     for symbol in symbols:
         close = 10_000 + np.cumsum(rng.integers(-20, 21, size=len(end)))
+        accepted = symbol not in unverified
         frames.append(
             pd.DataFrame(
                 {
@@ -1720,8 +1721,10 @@ def _pool_bars(symbols: list[str]) -> pd.DataFrame:
                     "low": close - 10,
                     "close": close,
                     "volume": rng.integers(1, 1000, size=len(end)).astype(float),
-                    "vendor": "toss",
+                    "vendor": "kiwoom",
                     "fetched_at": pd.Timestamp("2026-09-09 15:21", tz="Asia/Seoul"),
+                    "volume_ratio": 1.0 if accepted else 1.4,
+                    "accepted": accepted,
                 }
             )[list(DECISION_BARS_COLUMNS)]
         )
@@ -1758,8 +1761,8 @@ def test_run_topk_ranker_sleeve_core_bundle_fetches_bars_and_attaches_features(m
 
     fetched = []
 
-    def _fetch(symbols, d):
-        fetched.append((list(symbols), d))
+    def _fetch(symbols, d, reference_volume):
+        fetched.append((list(symbols), d, dict(reference_volume)))
         return _pool_bars(symbols)
 
     predict_mod, wide, decision = _core_sleeve_patches(monkeypatch, fetch=_fetch)
@@ -1774,7 +1777,8 @@ def test_run_topk_ranker_sleeve_core_bundle_fetches_bars_and_attaches_features(m
 
     out = predict_mod.run_topk_ranker_sleeve(decision)
 
-    assert fetched == [(wide["종목코드"].astype(str).tolist(), decision)]
+    expected_reference = dict(zip(wide["종목코드"].astype(str), wide["거래량"].astype(float), strict=True))
+    assert fetched == [(wide["종목코드"].astype(str).tolist(), decision, expected_reference)]
     assert set(contract.PIT_CORE_EXTRA_FEATURE_COLS) <= set(seen["columns"])
     assert len(out) == 3
 
@@ -1784,7 +1788,7 @@ def test_run_topk_ranker_sleeve_core_bundle_low_bar_coverage_is_no_decision(monk
 
     predict_mod, _wide, decision = _core_sleeve_patches(
         monkeypatch,
-        fetch=lambda _symbols, _d: pd.DataFrame(columns=list(DECISION_BARS_COLUMNS)),
+        fetch=lambda _symbols, _d, _ref: pd.DataFrame(columns=list(DECISION_BARS_COLUMNS)),
     )
     failures: list[Exception] = []
 
@@ -1805,7 +1809,7 @@ def test_run_topk_ranker_sleeve_base_bundle_never_fetches_bars(monkeypatch) -> N
     bundle = build_fixed_serving_bundle(list(FEATURE_COLS))
     bundle["top_k"] = 3
 
-    def _must_not_fetch(_symbols, _d):
+    def _must_not_fetch(_symbols, _d, _ref):
         raise AssertionError("base bundle must not fetch decision bars")
 
     monkeypatch.setattr(predict_mod, "load_daily_snapshot", lambda _d, **_kw: wide)
@@ -1824,7 +1828,7 @@ def test_run_topk_ranker_sleeve_persist_failure_does_not_block_decision(monkeypa
 
     predict_mod, _wide, decision = _core_sleeve_patches(
         monkeypatch,
-        fetch=lambda symbols, _d: _pool_bars(symbols),
+        fetch=lambda symbols, _d, _ref: _pool_bars(symbols),
         persist=_broken_persist,
     )
 
@@ -1840,17 +1844,163 @@ def test_fetch_pool_decision_bars_runs_fetch_over_one_session(monkeypatch) -> No
     client = object()
     recorded = {}
 
-    async def _fake_fetch(c, session, symbols, d):
-        recorded.update(client=c, session=session, symbols=list(symbols), decision=d)
+    async def _fake_fetch(c, session, symbols, d, *, reference_volume):
+        recorded.update(client=c, session=session, symbols=list(symbols), decision=d, reference=reference_volume)
         return _pool_bars(list(symbols))
 
-    monkeypatch.setattr(decision_bars, "build_decision_bars_client", lambda: client)
+    monkeypatch.setattr(decision_bars, "build_decision_bars_clients", lambda: client)
     monkeypatch.setattr(decision_bars, "fetch_decision_bars", _fake_fetch)
     decision = pd.Timestamp("2026-09-09")
 
-    out = predict_mod.fetch_pool_decision_bars(["000001", "000002"], decision)
+    out = predict_mod.fetch_pool_decision_bars(["000001", "000002"], decision, {"000001": 1.0e6})
 
     assert recorded["client"] is client
     assert recorded["symbols"] == ["000001", "000002"]
     assert recorded["decision"] == decision
+    assert recorded["reference"] == {"000001": 1.0e6}
     assert set(out["symbol"]) == {"000001", "000002"}
+
+
+def test_run_topk_ranker_sleeve_persists_rejected_bars(monkeypatch) -> None:
+    persisted = []
+
+    def _fetch(symbols, _d, _ref):
+        return _pool_bars(symbols, unverified=("000002",))
+
+    predict_mod, _wide, decision = _core_sleeve_patches(
+        monkeypatch,
+        fetch=_fetch,
+        persist=lambda _d, bars, **_k: persisted.append(bars.copy()),
+    )
+
+    predict_mod.run_topk_ranker_sleeve(decision)
+
+    assert len(persisted) == 1
+    assert (~persisted[0]["accepted"]).any()
+    assert set(persisted[0].loc[~persisted[0]["accepted"], "symbol"]) == {"000002"}
+
+
+def _six_admitted_wide(monkeypatch, wide: pd.DataFrame) -> pd.DataFrame:
+    import src.daily.predict as predict_mod
+
+    extra = []
+    for code in ("000005", "000006", "000007"):
+        row = wide.iloc[[0]].copy()
+        row["종목코드"] = code
+        row["종목명"] = code
+        row["거래량"] = 900_000 + int(code[-1]) * 10_000
+        row["admitted"] = True
+        extra.append(row)
+    extended = pd.concat([wide[wide["admitted"]], *extra], ignore_index=True)
+    monkeypatch.setattr(predict_mod, "restrict_to_rank_pool", lambda w, _d: w.reset_index(drop=True))
+    return extended
+
+
+def test_run_topk_ranker_sleeve_never_selects_unverified_symbol(monkeypatch) -> None:
+    import src.ml.topk_contract as contract
+
+    predict_mod, wide, decision = _core_sleeve_patches(monkeypatch, fetch=lambda s, _d, _r: _pool_bars(s))
+    extended = _six_admitted_wide(monkeypatch, wide)
+    monkeypatch.setattr(predict_mod, "load_daily_snapshot", lambda _d, **_kw: extended)
+    first = predict_mod.run_topk_ranker_sleeve(decision)
+    assert len(first) == 3
+    unverified = first["symbol"].iloc[0]
+
+    seen = {}
+    real_select = contract.select_topk_equal_weight
+
+    def _spy_select(features_df, bundle, *, top_k):
+        seen["features"] = features_df.copy()
+        return real_select(features_df, bundle, top_k=top_k)
+
+    monkeypatch.setattr(contract, "select_topk_equal_weight", _spy_select)
+    monkeypatch.setattr(
+        predict_mod,
+        "fetch_pool_decision_bars",
+        lambda symbols, _d, _ref: _pool_bars(list(symbols), unverified=(unverified,)),
+    )
+
+    out = predict_mod.run_topk_ranker_sleeve(decision)
+
+    assert unverified not in set(out["symbol"])
+    row = seen["features"].loc[seen["features"]["symbol"] == unverified].iloc[0]
+    assert not row["decision_bar_accepted"]
+    assert np.isnan(row["x_r30"])
+    assert not row["admitted"]
+
+
+def test_run_topk_ranker_sleeve_empty_picks_with_capture_metadata_does_not_raise(monkeypatch) -> None:
+    import pandas as pd
+
+    predict_mod, wide, decision = _core_sleeve_patches(monkeypatch, fetch=lambda s, _d, _r: _pool_bars(s))
+    extended = _six_admitted_wide(monkeypatch, wide)
+    stamped = extended.assign(
+        admitted=[True, True, False, False, False, False],
+        capture_run_id="run-1",
+        cohort_id="cohort-1",
+        feature_available_timestamp=pd.Timestamp("2026-09-09 15:20", tz="Asia/Seoul"),
+    )
+    monkeypatch.setattr(predict_mod, "load_daily_snapshot", lambda _d, **_kw: stamped)
+    pools: list[pd.DataFrame] = []
+
+    out = predict_mod.run_topk_ranker_sleeve(decision, on_rank_pool=pools.append)
+
+    assert out.empty
+    assert len(pools) == 1
+    assert set(pools[0]["capture_run_id"]) == {"run-1"}
+    assert set(pools[0]["cohort_id"]) == {"cohort-1"}
+
+
+def test_run_topk_ranker_sleeve_never_selects_name_without_path_features(monkeypatch) -> None:
+    import pandas as pd
+
+    predict_mod, wide, decision = _core_sleeve_patches(monkeypatch, fetch=lambda s, _d, _r: _pool_bars(s))
+    extended = _six_admitted_wide(monkeypatch, wide)
+    monkeypatch.setattr(predict_mod, "load_daily_snapshot", lambda _d, **_kw: extended)
+    baseline = predict_mod.run_topk_ranker_sleeve(decision)
+    short = baseline["symbol"].iloc[0]
+
+    def _fetch_with_short_bars(symbols, _d, _r):
+        bars = _pool_bars(list(symbols))
+        keep = (bars["symbol"] != short) | (bars["end_min"] <= 550)
+        return bars[keep].reset_index(drop=True)
+
+    monkeypatch.setattr(predict_mod, "fetch_pool_decision_bars", _fetch_with_short_bars)
+
+    out = predict_mod.run_topk_ranker_sleeve(decision)
+
+    assert len(out) == 3
+    assert short not in set(out["symbol"])
+
+
+def test_run_topk_ranker_sleeve_low_verified_coverage_is_no_decision(monkeypatch) -> None:
+    predict_mod, wide, decision = _core_sleeve_patches(
+        monkeypatch,
+        fetch=lambda symbols, _d, _ref: _pool_bars(list(symbols), unverified=tuple(list(symbols)[1:])),
+    )
+    failures: list[Exception] = []
+
+    out = predict_mod.run_topk_ranker_sleeve(decision, on_failure=failures.append)
+
+    assert out.empty
+    assert len(failures) == 1
+    assert isinstance(failures[0], ValueError)
+
+
+def test_run_topk_ranker_sleeve_empty_fetch_does_not_overwrite_evidence(monkeypatch) -> None:
+    from src.daily.decision_bars import _empty_frame
+
+    persisted = []
+    predict_mod, _wide, decision = _core_sleeve_patches(
+        monkeypatch,
+        fetch=lambda _symbols, _d, _ref: _empty_frame(),
+        persist=lambda _d, bars, **_k: persisted.append(bars),
+    )
+    failures: list[Exception] = []
+
+    out = predict_mod.run_topk_ranker_sleeve(decision, on_failure=failures.append)
+
+    assert persisted == []
+    assert out.empty
+    assert len(failures) == 1
+    assert isinstance(failures[0], ValueError)

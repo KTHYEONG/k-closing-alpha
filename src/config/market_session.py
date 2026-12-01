@@ -109,6 +109,8 @@ PAPER_ENTRY_CATCHUP_DEADLINE_HHMMSS: str = "083000"
 MAX_PREV_TRADING_DAY_LOOKBACK: int = 15
 ORDER_ENTRY_EARLIEST_HHMMSS: str = DECISION_WINDOW_START_HHMMSS
 ORDER_ENTRY_DECISION_WAIT_DEADLINE_HHMMSS: str = REALTIME_REQUOTE_DEADLINE_HHMMSS
+# Last KST time the decision-bar fetch may still wait; must stay below ORDER_ENTRY_DECISION_WAIT_DEADLINE_HHMMSS.
+DECISION_BARS_FETCH_DEADLINE_HHMMSS: str = "152600"
 ORDER_ENTRY_SUBMIT_DEADLINE_HHMMSS: str = "152900"
 # Last moment a failed read-only entry pre-check (token, orderable cash, price band) is retried: leaves time to
 # submit and for the operator page to be actionable before the submit deadline.

@@ -2673,3 +2673,104 @@ def test_kiwoom_program_trend_observer_failure_is_raw_capture_error() -> None:
                 object(), trading_date="20261130", market_code="P00101", exchange="1", max_pages=2, on_page=_boom
             )
         )
+
+
+def test_kiwoom_get_krx_minute_chart_uses_plain_code() -> None:
+    import asyncio
+
+    from src.api.kiwoom.client import KiwoomApiClient
+
+    client = KiwoomApiClient(app_key="k", secret_key="s")
+    client.token = "tok"
+    seen: list[tuple[str, str, dict]] = []
+
+    async def fake_post_tr(session, api_id, path, body, cont_yn="N", next_key="", max_retries=3):
+        seen.append((api_id, path, body))
+        return ({"return_code": 0, "stk_min_pole_chart_qry": []}, {"cont-yn": "N", "next-key": ""})
+
+    client._post_tr = fake_post_tr
+
+    res = asyncio.run(client.get_krx_minute_chart(object(), "5930", "2026-09-04"))
+
+    assert res == {"rt_cd": "0", "output2": [], "vendor": "kiwoom"}
+    assert seen == [
+        (
+            "ka10080",
+            "/api/dostk/chart",
+            {"stk_cd": "005930", "base_dt": "20260904", "tic_scope": "1", "upd_stkpc_tp": "0"},
+        ),
+    ]
+
+
+def test_kiwoom_get_krx_minute_chart_transport_error_logs_type_only(caplog) -> None:
+    import asyncio
+    import logging
+
+    from src.api.kiwoom.client import KiwoomApiClient
+
+    client = KiwoomApiClient(app_key="k", secret_key="s")
+    client.token = "tok"
+    secret_text = "token=abc123 host down"
+
+    async def transport_error(session, api_id, path, body, cont_yn="N", next_key="", max_retries=3):
+        raise RuntimeError(secret_text)
+
+    client._post_tr = transport_error
+
+    with caplog.at_level(logging.WARNING):
+        res = asyncio.run(client.get_krx_minute_chart(object(), "005930", "2026-09-04"))
+
+    assert res == {"rt_cd": "1", "msg1": "RuntimeError", "output2": [], "vendor": "kiwoom"}
+    assert secret_text not in caplog.text
+    assert "RuntimeError" in caplog.text
+
+
+def test_kiwoom_get_krx_minute_chart_filters_to_date_and_keeps_raw_prices() -> None:
+    import asyncio
+
+    from src.api.kiwoom.client import KiwoomApiClient
+
+    client = KiwoomApiClient(app_key="k", secret_key="s")
+    client.token = "tok"
+
+    async def fake_post_tr(session, api_id, path, body, cont_yn="N", next_key="", max_retries=3):
+        rows = [
+            {"cur_prc": "+257000", "trde_qty": "100", "cntr_tm": "20260904090000", "open_pric": "+256500", "high_pric": "+257000", "low_pric": "+256500"},
+            {"cur_prc": "+257000", "trde_qty": "100", "cntr_tm": "20260904153500", "open_pric": "+256500", "high_pric": "+257000", "low_pric": "+256500"},
+            {"cur_prc": "+257000", "trde_qty": "100", "cntr_tm": "20260903153000", "open_pric": "+256500", "high_pric": "+257000", "low_pric": "+256500"},
+        ]
+        return ({"return_code": 0, "stk_min_pole_chart_qry": rows}, {"cont-yn": "N", "next-key": ""})
+
+    client._post_tr = fake_post_tr
+
+    res = asyncio.run(client.get_krx_minute_chart(object(), "005930", "2026-09-04"))
+
+    assert res["rt_cd"] == "0"
+    assert [r["cntr_tm"] for r in res["output2"]] == ["20260904090000", "20260904153500"]
+    assert res["output2"][0]["cur_prc"] == "+257000"
+
+
+def test_kiwoom_get_krx_minute_chart_maps_vendor_and_transport_errors() -> None:
+    import asyncio
+
+    from src.api.kiwoom.client import KiwoomApiClient
+
+    client = KiwoomApiClient(app_key="k", secret_key="s")
+    client.token = "tok"
+
+    async def vendor_error(session, api_id, path, body, cont_yn="N", next_key="", max_retries=3):
+        return ({"return_code": 3, "return_msg": "invalid stk_cd"}, {})
+
+    client._post_tr = vendor_error
+    vendor = asyncio.run(client.get_krx_minute_chart(object(), "005930", "2026-09-04"))
+    assert vendor["rt_cd"] == "1"
+    assert vendor["msg1"] == "invalid stk_cd"
+    assert vendor["output2"] == []
+
+    async def transport_error(session, api_id, path, body, cont_yn="N", next_key="", max_retries=3):
+        raise RuntimeError("network down")
+
+    client._post_tr = transport_error
+    transport = asyncio.run(client.get_krx_minute_chart(object(), "005930", "2026-09-04"))
+    assert transport["rt_cd"] == "1"
+    assert transport["output2"] == []
