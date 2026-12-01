@@ -291,3 +291,53 @@ def test_append_orderbook_snapshots_refuses_evicted_partition(tmp_path, monkeypa
     with pytest.raises(EvictedPartitionError):
         orderbook_store.append_orderbook_snapshots(rows, "2026-09-04")
     assert not target.exists()
+
+
+def test_build_orderbook_rows_blank_string_becomes_none() -> None:
+    from datetime import datetime
+
+    from src.data.orderbook_store import build_orderbook_rows
+
+    output1 = {"new_mkop_cls_code": "  ", "askp1": "70000", "empty": ""}
+    rows = build_orderbook_rows({"rt_cd": "0", "output1": output1}, "005930", "NXT", "premarket", datetime(2026, 12, 1, 8, 30))
+
+    assert rows[0]["new_mkop_cls_code"] is None
+    assert rows[0]["empty"] is None
+    assert rows[0]["askp1"] == 70000
+
+
+def test_build_orderbook_rows_blank_iscd_stays_verbatim() -> None:
+    from datetime import datetime
+
+    from src.data.orderbook_store import build_orderbook_rows
+
+    output2 = {"stck_shrn_iscd": "  "}
+    rows = build_orderbook_rows({"rt_cd": "0", "output2": output2}, "005930", "NXT", "premarket", datetime(2026, 12, 1, 8, 30))
+
+    assert rows[0]["stck_shrn_iscd"] == "  "
+
+
+def test_append_orderbook_mixed_blank_and_numeric_code_writes(tmp_path, monkeypatch) -> None:
+    from datetime import datetime
+
+    import pandas as pd
+
+    from src.data import orderbook_store
+    from src.data.orderbook_store import build_orderbook_rows
+
+    monkeypatch.setattr(orderbook_store.settings, "HISTORY_DIR", tmp_path)
+
+    first_rows = build_orderbook_rows(
+        {"rt_cd": "0", "output1": {"new_mkop_cls_code": "20"}}, "005930", "NXT", "premarket", datetime(2026, 12, 1, 8, 15)
+    )
+    second_rows = build_orderbook_rows(
+        {"rt_cd": "0", "output1": {"new_mkop_cls_code": "  "}}, "005930", "NXT", "premarket", datetime(2026, 12, 1, 8, 16)
+    )
+
+    assert orderbook_store.append_orderbook_snapshots(first_rows, "2026-12-01", session="premarket") == 1
+    assert orderbook_store.append_orderbook_snapshots(second_rows, "2026-12-01", session="premarket") == 2
+
+    stored = pd.read_parquet(orderbook_store.orderbook_partition_path("2026-12-01", "premarket"))
+    assert len(stored) == 2
+    assert stored["new_mkop_cls_code"].isna().sum() == 1
+    assert stored["new_mkop_cls_code"].dropna().tolist() == [20]

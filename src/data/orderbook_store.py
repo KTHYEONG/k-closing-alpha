@@ -28,15 +28,18 @@ def _coerce_value(key: str, value: Any) -> Any:
     있고(예: "005930") 워런트/신주인수권 등에서 문자를 포함하기도 한다
     (예: "0220W0"). 식별자를 숫자로 바꾸면 선행 0이 소실되고, 같은 컬럼 안에
     숫자/문자열이 섞여 parquet 스키마 추론이 실패하므로 애초에 변환 대상에서
-    제외한다.
+    제외한다. 공백만 있는 문자열은 "값 없음"을 뜻하므로 None으로 저장해 숫자
+    컬럼에 str이 섞이지 않게 한다.
     """
     if key.endswith("iscd"):
         return value
     if isinstance(value, bool) or value is None or isinstance(value, (int, float)):
         return value
     if isinstance(value, str):
+        if value.strip() == "":
+            return None
         text = value.strip().replace(",", "")
-        if text != "" and _NUMERIC_RE.match(text):
+        if _NUMERIC_RE.match(text):
             num = pd.to_numeric(text, errors="coerce")
             if num is not None and not pd.isna(num):
                 return num
