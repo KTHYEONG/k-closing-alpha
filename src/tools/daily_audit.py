@@ -27,8 +27,10 @@ from src.config.base import TOPK_DECISIONS_PARQUET_NAME
 from src.config.collection import CollectionSettings
 from src.config.credential_expiry import CredentialRegistryError
 from src.config.market_session import (
+    BAR_STAMP_START,
     DECISION_WINDOW_END_HHMMSS,
     DECISION_WINDOW_START_HHMMSS,
+    INTRADAY_BAR_STAMP_CONVENTION,
     INTRADAY_SESSION_KRX_AFTERMARKET,
     INTRADAY_SESSION_NXT_AFTERMARKET,
     INTRADAY_SESSION_NXT_PREMARKET,
@@ -612,6 +614,27 @@ def _hhmm_to_minutes(hhmmss: str) -> int:
     return int(hhmmss[0:2]) * 60 + int(hhmmss[2:4])
 
 
+def _clock_stamp(moment: datetime) -> int:
+    return moment.hour * 10000 + moment.minute * 100 + moment.second
+
+
+def _shift_stamp_one_minute(stamp: int) -> int:
+    minutes = stamp // 10000 * 60 + stamp // 100 % 100 + 1
+    return minutes // 60 * 10000 + minutes % 60 * 100 + stamp % 100
+
+
+def _end_labelled_regular(frame: pd.DataFrame | None, close_stamp: int) -> pd.DataFrame | None:
+    """Map start-stamped vendor rows to their end label; the closing-auction stamp is already an end label."""
+    if frame is None or "vendor" not in frame.columns:
+        return frame
+    stamps = frame["ts_hms"].astype(int)
+    start_stamped = frame["vendor"].astype(str).map(
+        lambda vendor: INTRADAY_BAR_STAMP_CONVENTION.get(vendor) == BAR_STAMP_START
+    )
+    shift = start_stamped & (stamps != close_stamp)
+    return frame.assign(ts_hms=stamps.where(~shift, stamps.map(_shift_stamp_one_minute)))
+
+
 def expected_regular_stamps(clock: SessionClock) -> tuple[int, ...]:
     """Expected end-labeled regular-session 1m stamps (HHMMSS ints) for a session clock.
 
@@ -627,7 +650,7 @@ def expected_regular_stamps(clock: SessionClock) -> tuple[int, ...]:
     while tick <= last_continuous:
         stamps.append(tick.hour * 10000 + tick.minute * 100 + tick.second)
         tick += timedelta(minutes=1)
-    stamps.append(clock.close_at.hour * 10000 + clock.close_at.minute * 100 + clock.close_at.second)
+    stamps.append(_clock_stamp(clock.close_at))
     return tuple(stamps)
 
 
@@ -781,7 +804,7 @@ def audit_intraday_partitions(
     issues.extend(
         _audit_dense_partition(
             INTRADAY_SESSION_REGULAR,
-            frames[INTRADAY_SESSION_REGULAR],
+            _end_labelled_regular(frames[INTRADAY_SESSION_REGULAR], _clock_stamp(clock.close_at)),
             expected_regular_stamps(clock),
             tuple(cohort_symbols),
         )

@@ -2556,6 +2556,100 @@ def test_audit_intraday_partitions_flags_unexpected_regular_stamp() -> None:
     assert issues == ("intraday:regular:1:unexpected_bars",)
 
 
+def _start_stamped_grid(day="2026-09-23") -> list[int]:
+    from datetime import datetime, timedelta
+
+    grid = _standard_grid(day)
+    starts = [
+        int((datetime.strptime(f"{stamp:06d}", "%H%M%S") - timedelta(minutes=1)).strftime("%H%M%S"))
+        for stamp in grid[:-1]
+    ]
+    return [*starts, grid[-1]]
+
+
+def _vendor_regular_frame(vendor: str, stamps, symbol: str = "005930"):
+    import pandas as pd
+
+    return pd.DataFrame({"symbol": symbol, "ts_hms": list(stamps), "vendor": vendor})
+
+
+def _regular_audit_issues(regular_frame, krx_frame=None) -> tuple[str, ...]:
+    from datetime import date
+
+    from src.data.session_calendar import SessionKind
+    from src.tools import daily_audit
+
+    if krx_frame is None:
+        krx_frame = _stamp_frame(("005930",), daily_audit.expected_krx_aftermarket_stamps())
+    return daily_audit.audit_intraday_partitions(
+        date(2026, 9, 23),
+        clock=_session_clock("2026-09-23"),
+        session_kind=SessionKind.STANDARD,
+        cohort_symbols=("005930",),
+        read_partition=_clean_nxt_reader(regular_frame, krx_frame),
+    )
+
+
+def test_regular_grid_accepts_start_stamped_dbsec() -> None:
+    issues = _regular_audit_issues(_vendor_regular_frame("dbsec", _start_stamped_grid()))
+
+    assert not any(issue.startswith("intraday:regular:") for issue in issues)
+
+
+def test_regular_grid_accepts_full_start_stamped_kis() -> None:
+    issues = _regular_audit_issues(_vendor_regular_frame("kis", _start_stamped_grid()))
+
+    assert not any(issue.startswith("intraday:regular:") for issue in issues)
+
+
+def test_regular_grid_start_stamped_kis_with_hole_still_missing() -> None:
+    stamps = [stamp for stamp in _start_stamped_grid() if stamp != 125900]
+
+    issues = _regular_audit_issues(_vendor_regular_frame("kis", stamps))
+
+    assert "intraday:regular:1:missing_bars" in issues
+
+
+def test_regular_grid_start_stamped_out_of_session_still_unexpected() -> None:
+    frame = _vendor_regular_frame("dbsec", [*_start_stamped_grid(), 83000])
+
+    issues = _regular_audit_issues(frame)
+
+    assert "intraday:regular:1:unexpected_bars" in issues
+
+
+def test_regular_grid_end_stamped_ls_unchanged() -> None:
+    grid = _standard_grid()
+
+    assert not any(
+        issue.startswith("intraday:regular:")
+        for issue in _regular_audit_issues(_vendor_regular_frame("ls", grid))
+    )
+    issues = _regular_audit_issues(_vendor_regular_frame("ls", [*grid, 90000]))
+
+    assert issues == ("intraday:regular:1:unexpected_bars",)
+
+
+def test_regular_grid_unknown_vendor_not_repaired() -> None:
+    frame = _vendor_regular_frame("xyz", [*_standard_grid(), 90000])
+
+    issues = _regular_audit_issues(frame)
+
+    assert issues == ("intraday:regular:1:unexpected_bars",)
+
+
+def test_krx_aftermarket_grid_unchanged_by_regular_remap() -> None:
+    from src.tools import daily_audit
+
+    krx_expected = daily_audit.expected_krx_aftermarket_stamps()
+    regular = _vendor_regular_frame("kis", _start_stamped_grid())
+
+    assert _regular_audit_issues(regular, _vendor_regular_frame("kis", krx_expected)) == ()
+    assert _regular_audit_issues(regular, _vendor_regular_frame("kis", krx_expected[:-1])) == (
+        "intraday:krx_aftermarket:1:missing_bars",
+    )
+
+
 def test_audit_intraday_partitions_skips_krx_before_start_date() -> None:
     from datetime import date
 
