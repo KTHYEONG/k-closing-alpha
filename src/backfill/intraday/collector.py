@@ -1143,15 +1143,6 @@ async def _acquire_bars_symbol(
     dbsec_client: Any | None = None,
 ) -> tuple[pd.DataFrame, CoverageEntry]:
     priors: list[CoverageEntry] = []
-    if ls_client is not None:
-        frame, entry = await _ls_bar_attempt(
-            ls_client=ls_client, session=session, code=code, snapshot_date=snapshot_date,
-            trading_day=trading_day, ymd=ymd, floor=floor, ceil=ceil, session_tag=INTRADAY_SESSION_REGULAR,
-            dataset=CaptureDataset.MINUTE_BARS, store=store, run_id=run_id, profile=profile,
-        )
-        if entry.status == CaptureStatus.COMPLETE:
-            return frame, entry
-        priors.append(entry)
     if dbsec_client is not None:
         db_frame, db_entry = await _dbsec_bar_attempt(
             dbsec_client=dbsec_client, session=session, code=code, snapshot_date=snapshot_date,
@@ -1159,40 +1150,49 @@ async def _acquire_bars_symbol(
             dataset=CaptureDataset.MINUTE_BARS, store=store, run_id=run_id, profile=profile,
         )
         if db_entry.status == CaptureStatus.COMPLETE:
-            chained = db_entry
-            for prior in priors:
-                chained = _with_refs(chained, prior)
-            return db_frame, chained
+            return db_frame, db_entry
         priors.append(db_entry)
-    if priors:
-        repair_frame, repair_entry = await _kis_bar_attempt(
-            client=client, session=session, code=code, snapshot_date=snapshot_date, trading_day=trading_day,
-            ymd=ymd, bar_interval_minutes=bar_interval_minutes, floor=floor, ceil=ceil,
-            market_div_code=market_div_code, session_tag=INTRADAY_SESSION_REGULAR,
-            dataset=CaptureDataset.MINUTE_BARS, store=store, run_id=run_id, profile=profile, attempt=1,
-        )
-        if repair_entry.status == CaptureStatus.COMPLETE:
-            chained = repair_entry
-            for prior in priors:
-                chained = _with_refs(chained, prior)
-            return repair_frame, chained
-        staged = _stage_fragment(store, run_id=run_id, trading_day=trading_day, dataset=CaptureDataset.MINUTE_BARS,
-                                 symbol=code, session=INTRADAY_SESSION_REGULAR, frame=repair_frame,
-                                 reason="repair_incomplete")
-        prior_refs: list[Any] = []
-        for prior in priors:
-            prior_refs.extend(prior.raw_refs)
-        return _empty_bar_frame(snapshot_date), _terminal_entry(
-            symbol=code, dataset=CaptureDataset.MINUTE_BARS, venue=repair_entry.venue,
-            session=INTRADAY_SESSION_REGULAR, status=CaptureStatus.PARTIAL, rows=0,
-            reason=f"unrepaired:{repair_entry.reason}", refs=[*prior_refs, *repair_entry.raw_refs, staged],
-        )
-    return await _kis_bar_attempt(
+    kis_frame, kis_entry = await _kis_bar_attempt(
         client=client, session=session, code=code, snapshot_date=snapshot_date, trading_day=trading_day,
         ymd=ymd, bar_interval_minutes=bar_interval_minutes, floor=floor, ceil=ceil,
         market_div_code=market_div_code, session_tag=INTRADAY_SESSION_REGULAR,
-        dataset=CaptureDataset.MINUTE_BARS, store=store, run_id=run_id, profile=profile, attempt=0,
+        dataset=CaptureDataset.MINUTE_BARS, store=store, run_id=run_id, profile=profile,
+        attempt=1 if priors else 0,
     )
+    if kis_entry.status == CaptureStatus.COMPLETE:
+        return kis_frame, _with_prior_refs(kis_entry, priors)
+    ls_entries: list[CoverageEntry] = []
+    if ls_client is not None:
+        ls_frame, ls_entry = await _ls_bar_attempt(
+            ls_client=ls_client, session=session, code=code, snapshot_date=snapshot_date,
+            trading_day=trading_day, ymd=ymd, floor=floor, ceil=ceil, session_tag=INTRADAY_SESSION_REGULAR,
+            dataset=CaptureDataset.MINUTE_BARS, store=store, run_id=run_id, profile=profile,
+        )
+        if ls_entry.status == CaptureStatus.COMPLETE:
+            return ls_frame, _with_prior_refs(ls_entry, [*priors, kis_entry])
+        ls_entries.append(ls_entry)
+    if not priors and not ls_entries:
+        return kis_frame, kis_entry
+    staged = _stage_fragment(store, run_id=run_id, trading_day=trading_day, dataset=CaptureDataset.MINUTE_BARS,
+                             symbol=code, session=INTRADAY_SESSION_REGULAR, frame=kis_frame,
+                             reason="repair_incomplete")
+    prior_refs: list[Any] = []
+    for prior in priors:
+        prior_refs.extend(prior.raw_refs)
+    for ls_entry in ls_entries:
+        prior_refs.extend(ls_entry.raw_refs)
+    return _empty_bar_frame(snapshot_date), _terminal_entry(
+        symbol=code, dataset=CaptureDataset.MINUTE_BARS, venue=kis_entry.venue,
+        session=INTRADAY_SESSION_REGULAR, status=CaptureStatus.PARTIAL, rows=0,
+        reason=f"unrepaired:{kis_entry.reason}", refs=[*prior_refs, *kis_entry.raw_refs, staged],
+    )
+
+
+def _with_prior_refs(entry: CoverageEntry, priors: Sequence[CoverageEntry]) -> CoverageEntry:
+    chained = entry
+    for prior in reversed(priors):
+        chained = _with_refs(chained, prior)
+    return chained
 
 
 def _with_refs(entry: CoverageEntry, prior: CoverageEntry) -> CoverageEntry:

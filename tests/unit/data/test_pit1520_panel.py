@@ -1016,7 +1016,7 @@ def test_build_panel_vendor_ablation_drops_toss_with_reason() -> None:
 
 def test_default_config_rebuilds_toss_and_keeps_kis_value() -> None:
     config = Pit1520PanelConfig()
-    assert config.value_reconstructed_vendors == frozenset({"ls", "toss"})
+    assert config.value_reconstructed_vendors == frozenset({"ls", "toss", "dbsec", "kiwoom"})
     assert config.excluded_bar_vendors == frozenset()
     kis = pd.DataFrame([
         {**_bar("005930", 90000, 10000, 10100, 9900, 10000, 1000, "kis"), "value_krw": 10_123_456},
@@ -1744,3 +1744,68 @@ def test_partial_rebuild_without_provenance_is_refused(tmp_path) -> None:
         mod._publish_panel_build(_panel_main_result(), paths=paths, replace_dates=["2025-03-05"],
                                 reconstruct_consolidated=False, config_digest="")
     assert [path.read_bytes() for path in paths] == before
+
+
+def test_explained_halt_keeps_day() -> None:
+    from src.data.pit1520_panel import Pit1520PanelConfig, aggregate_decision_bars
+
+    gapped = _dense_kis_day(30, drop_minute=124900)
+    agg, excl = aggregate_decision_bars(gapped, config=Pit1520PanelConfig(), halt_minutes=frozenset({124900}))
+    assert len(agg) == 30
+    assert "vendor_minute_gap" not in set(excl["reason"])
+
+
+def test_partially_explained_gap_still_excluded() -> None:
+    from src.data.pit1520_panel import Pit1520PanelConfig, aggregate_decision_bars
+
+    bars = _dense_kis_day(30)
+    bars = bars[~bars["ts_hms"].isin([124900, 111000])]
+    agg, excl = aggregate_decision_bars(bars, config=Pit1520PanelConfig(), halt_minutes=frozenset({124900}))
+    assert len(agg) == 0
+    assert set(excl["reason"]) == {"vendor_minute_gap"}
+    assert "gap minutes=[111000]" in excl.iloc[0]["detail"]
+
+
+def test_panel_builder_passes_day_halt_minutes() -> None:
+    ph_rows = []
+    bars_parts = []
+    for i in range(30):
+        symbol = f"{i + 1:06d}"
+        ph_rows.append(_ph_row("2026-09-17", symbol, open=9900.0, close=9900.0, prev_close=9700.0, mc=1000.0))
+        ph_rows.append(_ph_row("2026-09-18", symbol, open=10000.0, close=10020.0, prev_close=9800.0))
+    bars = _dense_kis_day(30, drop_minute=124900)
+    bars_parts.append(bars)
+    ph = pd.DataFrame(ph_rows)
+    requested: list[str] = []
+
+    def halt_loader(day: str) -> frozenset[int]:
+        requested.append(day)
+        return frozenset({124900}) if day == "2026-09-18" else frozenset()
+
+    kept = build_pit1520_panel(
+        price_history=ph, dates=["2026-09-18"], bars_loader=lambda _d: bars,
+        live_loader=lambda _d: None, screen=_screen(), halt_minutes_loader=halt_loader,
+        source_policy=Policy.BARS_ONLY,
+    )
+    assert requested == ["2026-09-18"]
+    assert not (kept.exclusions["reason"] == "vendor_minute_gap").any()
+    assert len(kept.panel) == 30
+
+    dropped = build_pit1520_panel(
+        price_history=ph, dates=["2026-09-18"], bars_loader=lambda _d: bars,
+        live_loader=lambda _d: None, screen=_screen(), halt_minutes_loader=lambda _d: frozenset(),
+        source_policy=Policy.BARS_ONLY,
+    )
+    assert len(dropped.panel) == 0
+    assert (dropped.exclusions["reason"] == "vendor_minute_gap").all()
+
+
+def test_db_and_kiwoom_value_rebuilt_from_typical_price() -> None:
+    from src.data.pit1520_panel import Pit1520PanelConfig, aggregate_decision_bars
+
+    for vendor in ("dbsec", "kiwoom"):
+        bars = pd.DataFrame([
+            {**_bar("005930", 90000, 10000, 10100, 9900, 10000, 1000, vendor), "value_krw": 1},
+        ])
+        agg, _exc = aggregate_decision_bars(bars, config=Pit1520PanelConfig())
+        assert float(agg.iloc[0]["trade_value_100m"]) == pytest.approx((1000 * (10100 + 9900 + 10000) / 3) / 1e8)

@@ -256,7 +256,7 @@ class Pit1520PanelConfig:
         stamp_conventions: Vendor -> bar timestamp convention (start/end).
         max_open_mismatch_ticks: Head-truncation guard tolerance, in KRX ticks, around the price range traded
             in the head window.
-        value_reconstructed_vendors: Vendors whose per-bar traded value is not a trustworthy per-minute figure at the source and is rebuilt as volume x typical price ((high+low+close)/3). LS reports it in KRW millions per minute, so day sums run ~15% low at p5 (measured 2026-09: p5 0.997, 97% within 1% after rebuild). Toss exposes no value field at all; the schema's close x volume approximation is biased by the intra-minute range, so it is rebuilt the same way as LS.
+        value_reconstructed_vendors: Vendors whose per-bar traded value is rebuilt as volume x typical price ((high+low+close)/3) because the vendor reports no trustworthy per-minute value. LS reports it in KRW millions per minute (day sums ~15% low at p5 for 2026-09). Toss has no value field. DB and Kiwoom expose no per-bar value, so normalize_bar_frame approximates close x volume, which is biased by the intra-minute range.
         excluded_bar_vendors: Vendors whose bar symbol-days are dropped from the panel with reason `vendor_excluded`. It exists for ablation (panel with and without a vendor) and rollback, not as a quality filter.
         minute_gap_min_symbols: A day is checked for vendor-wide missing minutes only when at least this many
             symbols traded (small samples have legitimately empty minutes).
@@ -282,7 +282,7 @@ class Pit1520PanelConfig:
     )
     max_open_mismatch_ticks: int = 1
     head_window_minutes: int = 5
-    value_reconstructed_vendors: frozenset[str] = frozenset({"ls", "toss"})
+    value_reconstructed_vendors: frozenset[str] = frozenset({"ls", "toss", "dbsec", "kiwoom"})
     excluded_bar_vendors: frozenset[str] = frozenset()
     minute_gap_min_symbols: int = 30
     minute_gap_min_share: float = 0.2
@@ -395,7 +395,10 @@ def vendor_minute_gaps(bars: pd.DataFrame, *, config: Pit1520PanelConfig) -> lis
 
 
 def aggregate_decision_bars(
-    bars: pd.DataFrame, *, config: Pit1520PanelConfig
+    bars: pd.DataFrame,
+    *,
+    config: Pit1520PanelConfig,
+    halt_minutes: frozenset[int] = frozenset(),
 ) -> tuple[pd.DataFrame, pd.DataFrame]:
     """Aggregate one day's regular 1m bars to the decision cutoff per symbol.
 
@@ -407,6 +410,7 @@ def aggregate_decision_bars(
         bars: Canonical bar rows of one snapshot date (CANONICAL_BAR_COLUMNS: symbol, ts_hms, open, high,
             low, close, volume, value_krw, has_trade, vendor).
         config: Cutoff, floor and stamp conventions.
+        halt_minutes: Minute starts (HHMMSS) of a known market-wide halt; gap minutes inside it do not exclude the day.
 
     Returns:
         (aggregates, exclusions). aggregates has one row per symbol with columns symbol, open, high, low,
@@ -538,8 +542,11 @@ def aggregate_decision_bars(
         })
     gap_bars = bars[~bars["vendor"].astype(str).isin(config.excluded_bar_vendors)] if config.excluded_bar_vendors else bars
     gaps = vendor_minute_gaps(gap_bars, config=config)
-    if gaps:
-        detail = f"vendor gap minutes={gaps[:5]} n={len(gaps)}"
+    unexplained = [m for m in gaps if m not in halt_minutes]
+    if gaps and not unexplained:
+        logger.info("[DATA] stage=pit1520_panel status=MARKET_HALT minutes=%s", gaps)
+    if unexplained:
+        detail = f"vendor gap minutes={unexplained[:5]} n={len(unexplained)}"
         excluded.extend(
             {"symbol": str(r["symbol"]), "reason": PanelExclusionReason.VENDOR_MINUTE_GAP.value, "detail": detail}
             for r in rows
@@ -837,6 +844,7 @@ def build_pit1520_panel(
     consolidated_loader: Callable[[str], pd.DataFrame] | None = None,
     decomposition_config: DecompositionConfig | None = None,
     consolidated_symbol_days: frozenset[tuple[str, str]] | None = None,
+    halt_minutes_loader: Callable[[str], frozenset[int]] | None = None,
 ) -> Pit1520PanelResult:
     """Build the decision-time panel for the given dates.
 
@@ -857,6 +865,8 @@ def build_pit1520_panel(
             it carries PIT1520_RECON_COLUMNS (basis provenance plus calibrated error quantiles).
         consolidated_symbol_days: (date, symbol) pairs the tape basis ledger verdicts as consolidated tape;
             only those may attribute `consolidated_missing`.
+        halt_minutes_loader: Returns one date's known market-halt minute starts; None uses the market halt
+            registry with its evidence files. Gap minutes inside them do not exclude the day.
 
     Returns:
         Panel (sorted by date then symbol, unique (date, symbol)), exclusions
@@ -882,6 +892,10 @@ def build_pit1520_panel(
     if recon_on and cons_loader is None:
         raise ValueError("build_pit1520_panel reconstruct_consolidated requires consolidated_loader")
     known_consolidated = consolidated_symbol_days if consolidated_symbol_days is not None else frozenset()
+    if halt_minutes_loader is None:
+        from src.data.market_halts import halt_minutes_for_day
+
+        halt_minutes_loader = halt_minutes_for_day
     cons_cache: dict[str, pd.DataFrame] = {}
     out_columns = list(PIT1520_RECON_COLUMNS) if recon_on else list(PIT1520_PANEL_COLUMNS)
 
@@ -917,7 +931,8 @@ def build_pit1520_panel(
             index_basis = INDEX_BASIS_LIVE
         else:
             bars = bars_loader(day_label)
-            aggregates, bar_exclusions = aggregate_decision_bars(bars, config=config)
+            halt_minutes = halt_minutes_loader(day_label)
+            aggregates, bar_exclusions = aggregate_decision_bars(bars, config=config, halt_minutes=halt_minutes)
             recon_symbols: set[str] = set()
             if recon_on:
                 assert decomp is not None
@@ -934,6 +949,7 @@ def build_pit1520_panel(
                     decomposition_config=decomp,
                     config=config,
                     known_consolidated=known_consolidated,
+                    halt_minutes=halt_minutes,
                 )
                 if len(recon_aggregates):
                     aggregates = (
@@ -1351,6 +1367,7 @@ def _reconstruct_consolidated_day(
     decomposition_config: DecompositionConfig,
     config: Pit1520PanelConfig,
     known_consolidated: frozenset[tuple[str, str]],
+    halt_minutes: frozenset[int],
 ) -> tuple[pd.DataFrame, pd.DataFrame, set[str], list[dict[str, object]]]:
     """Reconstruct KRX-only bars for superset symbol-days that carry no exact bars.
 
@@ -1442,7 +1459,9 @@ def _reconstruct_consolidated_day(
         config,
         stamp_conventions={**dict(config.stamp_conventions), RECON_TOSS_VENDOR: BAR_STAMP_END},
     )
-    recon_aggregates, recon_exclusions = aggregate_decision_bars(merged, config=recon_config)
+    recon_aggregates, recon_exclusions = aggregate_decision_bars(
+        merged, config=recon_config, halt_minutes=halt_minutes
+    )
     recon_symbols = set(recon_aggregates["symbol"].astype(str).tolist()) if len(recon_aggregates) else set()
     return recon_aggregates, recon_exclusions, recon_symbols, extra_excluded
 

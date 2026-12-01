@@ -28,7 +28,7 @@ where = ["."]
 include = ["src*"]
 
 [tool.setuptools.package-data]
-"src.data" = ["capture_dicts/*.zdict"]
+"src.data" = ["capture_dicts/*.zdict", "market_halts.toml"]
 
 
 

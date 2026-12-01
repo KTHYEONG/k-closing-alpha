@@ -1,0 +1,16 @@
+# Reviewed market-wide trading halts (KRX circuit breakers). Minute starts are HHMMSS, inclusive.
+# Add an entry only with an independent record (exchange notice or a second bar family).
+
+[[halt]]
+date = "2024-08-05"
+first_minute = 141500
+last_minute = 142500
+evidence = "exchange_record"
+source = "KOSDAQ CB 13:56 and KOSPI CB 14:14 KST (20 min + 10 min call auction), press records of 2024-08-05; equals the stored-bar silent window"
+
+[[halt]]
+date = "2026-10-15"
+first_minute = 123900
+last_minute = 125200
+evidence = "cross_family"
+source = "stored regular partition: KIS and LS rows silent for the same 14 minutes"

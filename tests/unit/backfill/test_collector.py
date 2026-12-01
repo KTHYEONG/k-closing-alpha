@@ -664,7 +664,7 @@ def test_collect_bars_ls_failure_branches(tmp_path) -> None:
         )
     )
     assert delivered["005930"][1].status.value == "COMPLETE"
-    assert len(delivered["005930"][1].raw_refs) >= 2
+    assert len(delivered["005930"][1].raw_refs) >= 1
 
     delivered.clear()
     asyncio.run(
@@ -2461,55 +2461,69 @@ def _dbsec_routes(tmp_path):
     return _capture_profile(tmp_path, {"ls:t8412": "KRX", "dbsec:kr-chart/min": "KRX"})
 
 
-def test_regular_bars_use_dbsec_when_ls_incomplete(tmp_path) -> None:
+def _regular_bars(tmp_path, *, db, kis, ls=None, run_id):
     import asyncio
 
     from src.backfill.intraday.collector import collect_intraday_bars
 
     store = _capture_store(tmp_path)
     profile = _dbsec_routes(tmp_path)
-    ls = _LsBars([_ls_bar_row("090100")], terminal="page_budget")
-    db = _DbsecBars([_dbsec_bar_row("090000"), _dbsec_bar_row("153000")])
-    kis = _KisBars([_kis_bar_row("090100")])
     delivered = {}
     asyncio.run(
         collect_intraday_bars(
             kis, None, ["005930"], "2026-09-04", 1, ls_client=ls, dbsec_client=db,
-            profile=profile, capture_store=store, run_id="r-db-use",
+            profile=profile, capture_store=store, run_id=run_id,
             on_symbol=lambda symbol, frame, entry: delivered.update({symbol: (frame, entry)}),
         )
     )
-    frame, entry = delivered["005930"]
+    return delivered["005930"]
+
+
+def test_regular_bars_db_first(tmp_path) -> None:
+    ls = _LsBars([_ls_bar_row("090100")], terminal="page_budget")
+    db = _DbsecBars([_dbsec_bar_row("090000"), _dbsec_bar_row("153000")])
+    kis = _KisBars([_kis_bar_row("090100")])
+    frame, entry = _regular_bars(tmp_path, db=db, kis=kis, ls=ls, run_id="r-db-first")
     assert entry.status.value == "COMPLETE"
     assert frame["vendor"].tolist() == ["dbsec", "dbsec"]
     assert entry.venue == "KRX"
     assert not kis.historical_calls and not kis.intraday_calls
-    assert len(entry.raw_refs) >= 3
+    assert not ls.calls
+    assert len(entry.raw_refs) >= 2
 
 
 def test_regular_bars_fall_to_kis_when_dbsec_incomplete(tmp_path) -> None:
-    import asyncio
-
-    from src.backfill.intraday.collector import collect_intraday_bars
-
-    store = _capture_store(tmp_path)
-    profile = _dbsec_routes(tmp_path)
     ls = _LsBars([_ls_bar_row("090100")], terminal="page_budget")
     db = _DbsecBars([_dbsec_bar_row("090000")], terminal="page_budget")
     kis = _KisBars([_kis_bar_row("090100")])
-    delivered = {}
-    asyncio.run(
-        collect_intraday_bars(
-            kis, None, ["005930"], "2026-09-04", 1, ls_client=ls, dbsec_client=db,
-            profile=profile, capture_store=store, run_id="r-db-fall",
-            on_symbol=lambda symbol, frame, entry: delivered.update({symbol: (frame, entry)}),
-        )
-    )
-    frame, entry = delivered["005930"]
+    frame, entry = _regular_bars(tmp_path, db=db, kis=kis, ls=ls, run_id="r-db-fall")
     assert entry.status.value == "COMPLETE"
     assert frame["vendor"].tolist() == ["kis"]
     assert kis.historical_calls or kis.intraday_calls
-    assert len(entry.raw_refs) >= 4
+    assert not ls.calls
+    assert len(entry.raw_refs) >= 3
+
+
+def test_regular_bars_ls_last_resort(tmp_path) -> None:
+    ls = _LsBars([_ls_bar_row("090100")])
+    db = _DbsecBars([_dbsec_bar_row("090000")], terminal="page_budget")
+    kis = _KisBars([], rt="1")
+    frame, entry = _regular_bars(tmp_path, db=db, kis=kis, ls=ls, run_id="r-ls-last")
+    assert entry.status.value == "COMPLETE"
+    assert frame["vendor"].tolist() == ["ls"]
+    assert ls.calls
+    assert len(entry.raw_refs) >= 3
+
+
+def test_regular_bars_all_incomplete_stays_partial(tmp_path) -> None:
+    ls = _LsBars([_ls_bar_row("090100")], terminal="page_budget")
+    db = _DbsecBars([_dbsec_bar_row("090000")], terminal="page_budget")
+    kis = _KisBars([], rt="1")
+    frame, entry = _regular_bars(tmp_path, db=db, kis=kis, ls=ls, run_id="r-all-partial")
+    assert entry.status.value == "PARTIAL"
+    assert entry.reason.startswith("unrepaired:")
+    assert frame.empty
+    assert len(entry.raw_refs) >= 3
 
 
 def test_regular_bars_dbsec_without_auction_bar_not_certified(tmp_path) -> None:

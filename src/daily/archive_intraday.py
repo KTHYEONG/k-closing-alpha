@@ -19,6 +19,8 @@ from src.api.kis.client import KisApiClient, kis_data_client_kwargs
 from src.api.kiwoom.client import KiwoomApiClient
 from src.api.ls.client import LsApiClient
 from src.backfill.intraday.collector import (
+    _EXHAUSTED_TERMINALS,
+    _chart_budget,
     collect_aftermarket_trade_ticks,
     collect_intraday_bars,
     collect_intraday_trade_ticks,
@@ -52,7 +54,10 @@ from src.data.capture_contracts import (
 )
 from src.data.capture_store import CaptureStore
 from src.data.capture_store import resolve_capture_root as _capture_root
+from src.data.intraday_schema import normalize_bar_frame
 from src.data.intraday_store import write_intraday_partition, write_tick_partition
+from src.data.market_halts import HALT_REFERENCE_SYMBOL_COUNT, confirm_halt_minutes, write_halt_evidence
+from src.data.pit1520_panel import Pit1520PanelConfig, load_regular_bars, vendor_minute_gaps
 from src.data.session_calendar import SessionKind, resolve_session_day
 from src.data.trading_calendar import is_kis_trading_day, resolve_prev_trading_day_kis
 from src.execution.paper_broker import HeldRoster, load_held_roster
@@ -574,6 +579,52 @@ class _ArchiveRun:
     store: CaptureStore
 
 
+async def _record_market_halt_evidence(run: _ArchiveRun) -> None:
+    bars = load_regular_bars(run.snap_date)
+    primary = bars[bars["vendor"].astype(str) != "ls"]
+    config = Pit1520PanelConfig()
+    gaps = vendor_minute_gaps(primary, config=config)
+    ls_client = run.ls_client
+    if not gaps or ls_client is None:
+        return
+    volume = pd.to_numeric(primary["volume"], errors="coerce").fillna(0.0)
+    ranked = volume.groupby(primary["symbol"].astype(str)).sum().nlargest(HALT_REFERENCE_SYMBOL_COUNT)
+    reference_frames: list[pd.DataFrame] = []
+    for code in ranked.index:
+        try:
+            frame = await _fetch_ls_reference_bars(ls_client, run, str(code))
+        except Exception as exc:
+            logger.warning("[DATA] stage=market_halt symbol=%s status=SKIP reason=%s", code, type(exc).__name__)
+            continue
+        if frame is not None and not frame.empty:
+            reference_frames.append(frame)
+    reference = pd.concat(reference_frames, ignore_index=True) if reference_frames else pd.DataFrame()
+    reference_symbols = int(reference["symbol"].nunique()) if not reference.empty else 0
+    confirmed = confirm_halt_minutes(primary, reference, config=config)
+    write_halt_evidence(
+        run.snap_date,
+        gap_minutes=gaps,
+        confirmed_minutes=confirmed,
+        reference_symbols=reference_symbols,
+    )
+    logger.info(
+        "[DATA] stage=market_halt date=%s gaps=%d confirmed=%d reference_symbols=%d",
+        run.snap_date, len(gaps), len(confirmed), reference_symbols,
+    )
+
+
+async def _fetch_ls_reference_bars(ls_client: Any, run: _ArchiveRun, code: str) -> pd.DataFrame | None:
+    payload = await ls_client.get_minute_chart(
+        run.session, code, run.snap_date, budget=_chart_budget(run.profile),
+    )
+    if not isinstance(payload, dict) or payload.get("rt_cd") != "0":
+        return None
+    if payload.get("termination_reason") not in _EXHAUSTED_TERMINALS:
+        return None
+    rows = [dict(r) for r in (payload.get("output2") or []) if isinstance(r, dict)]
+    return normalize_bar_frame(pd.DataFrame(rows), "ls", run.snap_date, code)
+
+
 _StreamCollector = Callable[[_ArchiveRun, list[str], str, SymbolObserver], Awaitable[object]]
 """(run, target codes, run_id, on_symbol) -> collector result (ignored; rows arrive through on_symbol)."""
 
@@ -1024,6 +1075,13 @@ def run_intraday_archive(snapshot_date: str | None = None, bar_interval_minutes:
                     len(entries_by_key[spec.key]),
                     counts[spec.key],
                 )
+            if "regular" in active_phases:
+                try:
+                    await _record_market_halt_evidence(archive_run)
+                except Exception as exc:
+                    logger.warning(
+                        "[DATA] stage=market_halt status=FAILED date=%s reason=%s", snap_date, type(exc).__name__,
+                    )
             collected_entries: list[CoverageEntry] = []
             for spec in active_specs:
                 collected_entries.extend(entries_by_key[spec.key])

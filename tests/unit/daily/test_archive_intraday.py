@@ -3497,3 +3497,142 @@ def test_archive_regular_and_krx_after_streams_receive_dbsec_client(monkeypatch,
     assert seen["nxt_after"] == "missing"
     assert seen["nxt_pre"] == "missing"
 
+
+
+def _halt_day_bars(vendor: str, n_symbols: int, silent_starts: frozenset[int]):
+    import pandas as pd
+
+    from src.data.pit1520_panel import _shift_minutes
+
+    rows = []
+    for i in range(n_symbols):
+        symbol = f"{i + 1:06d}"
+        for start in range(90000, 152000, 100):
+            if start in silent_starts:
+                continue
+            stamp = _shift_minutes(start, 1) if vendor == "ls" else start
+            rows.append({
+                "symbol": symbol, "ts_hms": stamp, "open": 10000.0, "high": 10010.0, "low": 9990.0,
+                "close": 10000.0, "volume": 10.0, "value_krw": 100000, "has_trade": True, "vendor": vendor,
+            })
+    return pd.DataFrame(rows)
+
+
+class _HaltLs:
+    def __init__(self, silent_stamps):
+        self.calls = []
+        self._silent = silent_stamps
+
+    async def get_minute_chart(self, session, code, target_date, budget=None, on_page=None):
+        self.calls.append(code)
+        rows = [
+            {"date": "20260907", "time": f"{stamp:06d}", "open": 10000, "high": 10010, "low": 9990,
+             "close": 10000, "jdiff_vol": 10, "value": 10}
+            for stamp in range(90100, 152100, 100)
+            if stamp not in self._silent
+        ]
+        return {"rt_cd": "0", "output2": rows, "termination_reason": "exhausted"}
+
+
+def _halt_run(tmp_path, ls_client):
+    from src.daily import archive_intraday
+
+    return archive_intraday._ArchiveRun(
+        client=None, session=None, ls_client=ls_client, kiwoom_client=None, dbsec_client=None,
+        snap_date="2026-09-07", interval=1, profile=_raw_profile(tmp_path), store=_archive_store(tmp_path),
+    )
+
+
+def test_halt_evidence_skipped_without_gaps(monkeypatch, tmp_path) -> None:
+    import asyncio
+
+    from src.daily import archive_intraday
+
+    bars = _halt_day_bars("kis", 30, frozenset())
+    monkeypatch.setattr(archive_intraday, "load_regular_bars", lambda _d: bars)
+    ls = _HaltLs(frozenset())
+    asyncio.run(archive_intraday._record_market_halt_evidence(_halt_run(tmp_path, ls)))
+    assert ls.calls == []
+    assert not (tmp_path / "market_halts").exists()
+
+
+def test_halt_evidence_written_on_gap(monkeypatch, tmp_path) -> None:
+    import asyncio
+
+    from src.daily import archive_intraday
+    from src.data import market_halts
+
+    bars = _halt_day_bars("kis", 30, frozenset({124900}))
+    monkeypatch.setattr(archive_intraday, "load_regular_bars", lambda _d: bars)
+    real_write = market_halts.write_halt_evidence
+    monkeypatch.setattr(
+        archive_intraday, "write_halt_evidence", lambda day, **kw: real_write(day, root=tmp_path, **kw),
+    )
+
+    def _no_partition(*_a, **_kw):
+        raise AssertionError("reference bars must not reach an intraday partition")
+
+    monkeypatch.setattr(archive_intraday, "write_intraday_partition", _no_partition)
+    ls = _HaltLs(frozenset({125000}))
+    asyncio.run(archive_intraday._record_market_halt_evidence(_halt_run(tmp_path, ls)))
+
+    assert ls.calls
+    evidence = market_halts.halt_minutes_for_day("2026-09-07", registry=[], root=tmp_path)
+    assert evidence == frozenset({124900})
+
+
+def test_halt_evidence_failure_does_not_fail_archive(monkeypatch, tmp_path, caplog) -> None:
+    import logging
+
+    import pandas as pd
+
+    from src.daily import archive_intraday
+
+    _publish_cohort(_archive_store(tmp_path), "2026-09-07", ["005930"])
+    _publish_cohort(_archive_store(tmp_path), "2026-09-04", ["005930"])
+
+    async def _fake(*_a, **_kw):
+        return pd.DataFrame()
+
+    _raw_archive_mocks(monkeypatch, tmp_path, _fake)
+    _seed_panel(tmp_path, {"2026-09-04": ["005930"], "2026-09-03": ["005930"]})
+
+    async def _boom(_run):
+        raise RuntimeError("halt probe down")
+
+    monkeypatch.setattr(archive_intraday, "_record_market_halt_evidence", _boom)
+    with caplog.at_level(logging.WARNING, logger=archive_intraday.logger.name):
+        result = archive_intraday.run_intraday_archive(
+            snapshot_date="2026-09-07", profile=_raw_profile(tmp_path), phase="regular",
+        )
+    assert result == (0, 0, 0)
+    assert sum("stage=market_halt status=FAILED" in r.getMessage() for r in caplog.records) == 1
+
+
+class _FaultyHaltLs(_HaltLs):
+    async def get_minute_chart(self, session, code, target_date, budget=None, on_page=None):
+        if code == "000002":
+            raise RuntimeError("ls down")
+        if code == "000005":
+            return {"rt_cd": "1", "output2": []}
+        if code == "000003":
+            return {"rt_cd": "0", "output2": [], "termination_reason": "page_budget"}
+        return await super().get_minute_chart(session, code, target_date, budget=budget, on_page=on_page)
+
+
+def test_halt_reference_skips_failed_and_truncated_symbols(monkeypatch, tmp_path) -> None:
+    import asyncio
+
+    from src.daily import archive_intraday
+    from src.data import market_halts
+
+    bars = _halt_day_bars("kis", 35, frozenset({124900}))
+    monkeypatch.setattr(archive_intraday, "load_regular_bars", lambda _d: bars)
+    real_write = market_halts.write_halt_evidence
+    monkeypatch.setattr(
+        archive_intraday, "write_halt_evidence", lambda day, **kw: real_write(day, root=tmp_path, **kw),
+    )
+    ls = _FaultyHaltLs(frozenset({125000}))
+    asyncio.run(archive_intraday._record_market_halt_evidence(_halt_run(tmp_path, ls)))
+    assert "000004" in ls.calls
+    assert market_halts.halt_minutes_for_day("2026-09-07", registry=[], root=tmp_path) == frozenset({124900})
