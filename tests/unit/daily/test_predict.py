@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import json
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import numpy as np
 import pandas as pd
@@ -613,7 +613,7 @@ def test_run_automated_topk_decision_records_no_decision_on_systemic_failure(mon
 
     import src.daily.predict as predict_mod
 
-    def _sleeve(_d, *, on_failure=None, on_rank_pool=None):
+    def _sleeve(_d, *, on_failure=None, on_rank_pool=None, on_gate_stats=None):
         on_failure(ValueError("stale price_history: latest=2026-09-10"))
         return pd.DataFrame()
 
@@ -644,7 +644,7 @@ def test_run_automated_topk_decision_treats_holiday_failure_as_ok(monkeypatch) -
 
     import src.daily.predict as predict_mod
 
-    def _sleeve(_d, *, on_failure=None, on_rank_pool=None):
+    def _sleeve(_d, *, on_failure=None, on_rank_pool=None, on_gate_stats=None):
         on_failure(ValueError("live_rows is empty; nothing to decide on"))
         return pd.DataFrame()
 
@@ -674,7 +674,7 @@ def test_run_automated_topk_decision_records_ok_for_empty_pool_and_picks(monkeyp
     def _no_calendar(_d):
         raise AssertionError("calendar lookup only on failure")
 
-    monkeypatch.setattr(predict_mod, "run_topk_ranker_sleeve", lambda _d, *, on_failure=None, on_rank_pool=None: pd.DataFrame())
+    monkeypatch.setattr(predict_mod, "run_topk_ranker_sleeve", lambda _d, *, on_failure=None, on_rank_pool=None, on_gate_stats=None: pd.DataFrame())
     recorder = Mock()
 
     # When: 정상 무결정(admitted < top_k)
@@ -689,7 +689,7 @@ def test_run_automated_topk_decision_records_ok_for_empty_pool_and_picks(monkeyp
     sleeve_df = pd.DataFrame(
         {"symbol": ["000001", "000002", "000003"], "name": ["A", "B", "C"], "pred": [0.02, 0.01, 0.005], "allocation": [1 / 3] * 3}
     )
-    monkeypatch.setattr(predict_mod, "run_topk_ranker_sleeve", lambda _d, *, on_failure=None, on_rank_pool=None: sleeve_df)
+    monkeypatch.setattr(predict_mod, "run_topk_ranker_sleeve", lambda _d, *, on_failure=None, on_rank_pool=None, on_gate_stats=None: sleeve_df)
     persist_mock = Mock(return_value=3)
     monkeypatch.setattr(predict_mod, "persist_topk_decision", persist_mock)
     monkeypatch.setattr(predict_mod, "print_table", Mock())
@@ -907,7 +907,7 @@ def test_run_automated_topk_decision_persists_rank_pool_with_code_commit(monkeyp
     def _no_calendar(_d):
         raise AssertionError("calendar lookup only on failure")
 
-    def _sleeve(_d, *, on_failure=None, on_rank_pool=None):
+    def _sleeve(_d, *, on_failure=None, on_rank_pool=None, on_gate_stats=None):
         on_rank_pool(pool_df)
         return sleeve_df
 
@@ -929,7 +929,7 @@ def test_run_automated_topk_decision_persists_rank_pool_with_code_commit(monkeyp
     assert kwargs == {"code_commit": "abc123"}
 
     # And: 빈 픽(admitted < top_k)이어도 풀 예측은 기록된다
-    def _empty(_d, *, on_failure=None, on_rank_pool=None):
+    def _empty(_d, *, on_failure=None, on_rank_pool=None, on_gate_stats=None):
         on_rank_pool(pool_df)
         return pd.DataFrame()
 
@@ -939,7 +939,7 @@ def test_run_automated_topk_decision_persists_rank_pool_with_code_commit(monkeyp
     pool_persist.assert_called_once()
 
     # And: 시스템 실패 경로는 풀 기록 없음
-    def _fail(_d, *, on_failure=None, on_rank_pool=None):
+    def _fail(_d, *, on_failure=None, on_rank_pool=None, on_gate_stats=None):
         on_failure(ValueError("stale price_history"))
         return pd.DataFrame()
 
@@ -1349,7 +1349,7 @@ def test_run_automated_topk_decision_standard_session_behaves_as_before(monkeypa
         "symbol": ["000001", "000002", "000003"], "name": ["A", "B", "C"],
         "pred": [0.02, 0.01, 0.005], "allocation": [1 / 3] * 3,
     })
-    monkeypatch.setattr(predict_mod, "run_topk_ranker_sleeve", lambda _d, *, on_failure=None, on_rank_pool=None: sleeve_df)
+    monkeypatch.setattr(predict_mod, "run_topk_ranker_sleeve", lambda _d, *, on_failure=None, on_rank_pool=None, on_gate_stats=None: sleeve_df)
     persist_mock = Mock(return_value=3)
     monkeypatch.setattr(predict_mod, "persist_topk_decision", persist_mock)
     monkeypatch.setattr(predict_mod, "persist_rank_pool_predictions", Mock())
@@ -2174,3 +2174,167 @@ def test_run_topk_ranker_sleeve_empty_fetch_does_not_overwrite_evidence(monkeypa
     assert out.empty
     assert len(failures) == 1
     assert isinstance(failures[0], ValueError)
+
+
+def _gate_picks(n: int) -> pd.DataFrame:
+    codes = ["000001", "000002", "000003", "000004"][:n]
+    return pd.DataFrame({"symbol": codes, "name": codes, "pred": [0.02] * n, "allocation": [1 / n] * n})
+
+def _gate_sleeve(monkeypatch, picks: pd.DataFrame, stats=(), pools=()) -> tuple[Mock, Mock]:
+    import src.daily.predict as predict_mod
+
+    def _sleeve(_d, *, on_failure=None, on_rank_pool=None, on_gate_stats=None):
+        for item in stats:
+            on_gate_stats(item)
+        for pool in pools:
+            on_rank_pool(pool)
+        return picks
+
+    persist_topk = Mock(return_value=len(picks))
+    persist_rank = Mock()
+    monkeypatch.setattr(predict_mod, "run_topk_ranker_sleeve", _sleeve)
+    monkeypatch.setattr(predict_mod, "persist_topk_decision", persist_topk)
+    monkeypatch.setattr(predict_mod, "persist_rank_pool_predictions", persist_rank)
+    monkeypatch.setattr(predict_mod, "resolve_code_commit", lambda: "test-commit")
+    monkeypatch.setattr(predict_mod, "print_table", Mock())
+    return persist_topk, persist_rank
+
+def _run_gate_decision(recorder: Mock) -> None:
+    import src.daily.predict as predict_mod
+
+    predict_mod.run_automated_topk_decision(
+        pd.Timestamp("2026-09-14"), record_fn=recorder, trading_day_fn=lambda _d: True
+    )
+
+def test_degraded_when_acceptance_below_threshold(monkeypatch) -> None:
+    from src.daily.predict import DecisionBarsGateStats
+
+    persist_topk, _ = _gate_sleeve(
+        monkeypatch, _gate_picks(3), stats=[DecisionBarsGateStats(requested=64, accepted=60, excluded_admitted=0, top_k=3)]
+    )
+    recorder = Mock()
+
+    _run_gate_decision(recorder)
+
+    persist_topk.assert_called_once()
+    args, kwargs = recorder.call_args
+    assert args == ("DEGRADED",)
+    assert kwargs["reason"] == "decision_bars_acceptance:60of64"
+    assert kwargs["metrics"] == {"n_picks": 3, "accepted": 60, "requested": 64, "excluded_admitted": 0}
+
+def test_degraded_when_picks_short_with_exclusions(monkeypatch) -> None:
+    from src.daily.predict import DecisionBarsGateStats
+
+    persist_topk, _ = _gate_sleeve(
+        monkeypatch, _gate_picks(2), stats=[DecisionBarsGateStats(requested=64, accepted=64, excluded_admitted=4, top_k=3)]
+    )
+    recorder = Mock()
+
+    _run_gate_decision(recorder)
+
+    persist_topk.assert_called_once()
+    args, kwargs = recorder.call_args
+    assert args == ("DEGRADED",)
+    assert kwargs["reason"] == "picks_short:2of3_excluded:4"
+
+def test_empty_sleeve_with_exclusions_is_degraded(monkeypatch) -> None:
+    from src.daily.predict import DecisionBarsGateStats
+
+    stats = [DecisionBarsGateStats(requested=64, accepted=64, excluded_admitted=4, top_k=3)]
+    pool = pd.DataFrame({"symbol": ["000001"], "pred": [0.01]})
+    persist_topk, persist_rank = _gate_sleeve(monkeypatch, pd.DataFrame(), stats=stats, pools=[pool])
+    recorder = Mock()
+
+    _run_gate_decision(recorder)
+
+    persist_topk.assert_not_called()
+    persist_rank.assert_called_once()
+    args, kwargs = recorder.call_args
+    assert args == ("DEGRADED",)
+    assert kwargs["reason"] == "admitted_below_top_k;picks_short:0of3_excluded:4"
+
+def test_healthy_gate_stays_ok(monkeypatch) -> None:
+    from src.daily.predict import DecisionBarsGateStats
+
+    _gate_sleeve(
+        monkeypatch, _gate_picks(3), stats=[DecisionBarsGateStats(requested=64, accepted=64, excluded_admitted=0, top_k=3)]
+    )
+    recorder = Mock()
+
+    _run_gate_decision(recorder)
+
+    args, kwargs = recorder.call_args
+    assert args == ("OK",)
+    assert kwargs == {"run_date": "2026-09-14", "reason": "", "metrics": {"n_picks": 3}}
+
+def test_short_picks_without_exclusions_stay_ok(monkeypatch) -> None:
+    from src.daily.predict import DecisionBarsGateStats
+
+    healthy = DecisionBarsGateStats(requested=64, accepted=64, excluded_admitted=0, top_k=3)
+    _gate_sleeve(monkeypatch, _gate_picks(2), stats=[healthy])
+    recorder = Mock()
+    _run_gate_decision(recorder)
+    assert recorder.call_args.args == ("OK",)
+    assert recorder.call_args.kwargs["reason"] == ""
+
+    _gate_sleeve(monkeypatch, pd.DataFrame(), stats=[healthy])
+    empty_recorder = Mock()
+    _run_gate_decision(empty_recorder)
+    assert empty_recorder.call_args.args == ("OK",)
+    assert empty_recorder.call_args.kwargs["reason"] == "admitted_below_top_k"
+
+def test_no_decision_paths_do_not_report_gate_stats(monkeypatch) -> None:
+    import src.daily.predict as predict_mod
+
+    def _missing(import_dir=None):
+        raise FileNotFoundError("model artifact bundle not found")
+
+    wide = pd.DataFrame({"종목코드": ["000001"], "종목명": ["AAA"], "admitted": [True]})
+    monkeypatch.setattr(predict_mod, "load_daily_snapshot", lambda _d, **_kw: wide)
+    monkeypatch.setattr(predict_mod, "restrict_to_rank_pool", lambda w, _d: w)
+    monkeypatch.setattr(predict_mod, "load_model_bundle", _missing)
+    gate_callback = Mock()
+    failures: list[Exception] = []
+
+    out = predict_mod.run_topk_ranker_sleeve(
+        pd.Timestamp("2026-09-09"), on_failure=failures.append, on_gate_stats=gate_callback
+    )
+
+    assert out.empty and len(failures) == 1
+    gate_callback.assert_not_called()
+
+def test_run_topk_ranker_sleeve_reports_gate_counts(monkeypatch) -> None:
+    from src.daily.predict import DecisionBarsGateStats
+
+    predict_mod, wide, decision = _core_sleeve_patches(monkeypatch, fetch=lambda s, _d, _r: _pool_bars(s))
+    extended = _six_admitted_wide(monkeypatch, wide)
+    monkeypatch.setattr(predict_mod, "load_daily_snapshot", lambda _d, **_kw: extended)
+    unverified = predict_mod.run_topk_ranker_sleeve(decision)["symbol"].iloc[0]
+    monkeypatch.setattr(
+        predict_mod,
+        "fetch_pool_decision_bars",
+        lambda symbols, _d, _ref: _pool_bars(list(symbols), unverified=(unverified,)),
+    )
+    stats: list[DecisionBarsGateStats] = []
+
+    predict_mod.run_topk_ranker_sleeve(decision, on_gate_stats=stats.append)
+
+    assert len(stats) == 1
+    assert (stats[0].requested, stats[0].accepted, stats[0].excluded_admitted) == (len(extended), len(extended) - 1, 1)
+    assert stats[0].top_k == 3
+
+def test_degraded_reason_threshold_boundary() -> None:
+    from src.daily.predict import DecisionBarsGateStats, degraded_reason
+
+    assert degraded_reason(DecisionBarsGateStats(requested=100, accepted=98, excluded_admitted=0, top_k=3), 3) is None
+    assert (
+        degraded_reason(DecisionBarsGateStats(requested=100, accepted=97, excluded_admitted=0, top_k=3), 3)
+        == "decision_bars_acceptance:97of100"
+    )
+
+@pytest.mark.parametrize("bad", [0.0, -0.1, 1.5, float("nan"), float("inf")])
+def test_config_rejects_bad_acceptance_threshold(bad) -> None:
+    from src.daily.decision_bars import DecisionBarsConfig
+
+    with pytest.raises(ValueError, match="acceptance_alert_min"):
+        DecisionBarsConfig(acceptance_alert_min=bad)

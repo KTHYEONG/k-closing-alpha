@@ -41,6 +41,7 @@ class IncidentKind(StrEnum):
     ORDER_RECONCILE_EXIT = "order_reconcile_exit"
     COLLECT = "collect"
     PREDICT = "predict"
+    PREDICT_DEGRADED = "predict_degraded"
     FINALIZE_CLOSE = "finalize_close"
     PRICE_PANEL_STALE = "price_panel_stale"
     KIS_TOKEN_WARMUP = "kis_token_warmup"  # noqa: S105 - incident label, not a credential
@@ -150,6 +151,12 @@ INCIDENT_TEXTS: Mapping[IncidentKind, IncidentText] = MappingProxyType(
             what="오늘 종가 매수 후보(결정)가 생성되지 않았습니다.",
             auto_action="없음(결정 단계는 자동 재실행하지 않음).",
             action="15:28 전에 원인을 확인하세요. 시간이 지나면 오늘은 매매 없이 넘어가며 내일 15:20 전까지 원인을 수정하세요.",
+        ),
+        IncidentKind.PREDICT_DEGRADED: IncidentText(
+            summary="결정 입력 일부 누락",
+            what="결정 단계는 끝났지만 일부 종목의 분봉이 검증되지 않거나 분봉 피처를 계산하지 못해 후보에서 제외됐습니다.",
+            auto_action="검증된 종목만으로 선정했습니다. 선정이 저장되지 않았다면 오늘은 매수하지 않습니다.",
+            action="오늘 선정 결과와 predict 로그의 decision_bars 줄을 확인하고 다음 결정 전에 원인을 점검하세요.",
         ),
         IncidentKind.FINALIZE_CLOSE: IncidentText(
             summary="종가 확정 실패",
@@ -281,6 +288,7 @@ CRITICAL_RUN_OUTCOMES: Mapping[str, OutcomeRule] = MappingProxyType(
 # 11:30 safety run; earlier stale runs log `stale_panel_pending_retry` and never reach this table.
 PRICE_INGEST_JOB: str = "price_ingest"
 PRICE_INGEST_STALE_REASON: str = "stale_panel"
+PREDICT_JOB: str = "predict"
 
 # Offsite backup verdicts that mean "no good copy"; deferred/draining/running are progress states.
 BACKUP_FAILING_KEYS: frozenset[str] = frozenset(
@@ -339,6 +347,8 @@ def classify_run_outcome(job: str, outcome: str, reason: str) -> IncidentKind | 
     """Return the incident kind a recorded run outcome pages as, or None when it is SILENT."""
     if job == PRICE_INGEST_JOB:
         return IncidentKind.PRICE_PANEL_STALE if outcome == "DEGRADED" and reason == PRICE_INGEST_STALE_REASON else None
+    if job == PREDICT_JOB and outcome == "DEGRADED":
+        return IncidentKind.PREDICT_DEGRADED
     rule = CRITICAL_RUN_OUTCOMES.get(job)
     if rule is None or outcome not in rule.outcomes or reason in rule.silent_reasons:
         return None

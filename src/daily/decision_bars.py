@@ -44,6 +44,7 @@ class DecisionBarsConfig:
     max_retry_rounds: int = 6
     retry_pause_seconds: float = 5.0
     stage_timeout_seconds: float = 75.0
+    acceptance_alert_min: float = 0.98
 
     def __post_init__(self) -> None:
         if (
@@ -74,6 +75,12 @@ class DecisionBarsConfig:
             or self.stage_timeout_seconds <= 0
         ):
             raise ValueError("stage_timeout_seconds must be finite and positive")
+        if (
+            isinstance(self.acceptance_alert_min, bool)
+            or not math.isfinite(self.acceptance_alert_min)
+            or not 0 < self.acceptance_alert_min <= 1
+        ):
+            raise ValueError("acceptance_alert_min must be finite and in (0, 1]")
 
 
 DEFAULT_DECISION_BARS_CONFIG: DecisionBarsConfig = DecisionBarsConfig()

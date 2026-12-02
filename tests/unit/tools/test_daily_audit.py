@@ -6461,3 +6461,26 @@ def test_market_context_failed_is_issue() -> None:
     manifest = _market_context_manifest([CaptureStatus.COMPLETE, CaptureStatus.FAILED])
 
     assert daily_audit._audit_market_context([manifest]) == ["collection:market_context:1:failed"]
+
+
+@pytest.mark.parametrize(("predict_outcome", "decided"), [("DEGRADED", True), ("NO_DECISION", False), ("SKIPPED", False)])
+def test_audit_decision_counts_predict_degraded(monkeypatch, tmp_path, predict_outcome, decided) -> None:
+    import pandas as pd
+
+    from src.tools import daily_audit
+
+    parquet_dir = tmp_path / "parquet"
+    paper_dir = tmp_path / "paper"
+    parquet_dir.mkdir()
+    paper_dir.mkdir()
+    monkeypatch.setattr(daily_audit.settings, "PARQUET_DIR", parquet_dir, raising=False)
+    monkeypatch.setattr(daily_audit.settings, "PAPER_DIR", paper_dir, raising=False)
+    monkeypatch.setattr(daily_audit, "fetch_archive_snapshot", lambda snapshot_date=None, **kw: pd.DataFrame())
+    monkeypatch.setattr(daily_audit, "resolve_previous_archive_date", lambda _d: None)
+    monkeypatch.setattr(daily_audit, "intraday_partition_path", lambda *_a: tmp_path / "missing.parquet")
+    monkeypatch.setattr(daily_audit, "load_run_outcomes", lambda _d: {"predict": predict_outcome})
+
+    result = daily_audit.audit_daily_completeness("2026-09-14")
+
+    assert result["decision"] is decided
+

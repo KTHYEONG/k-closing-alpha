@@ -181,3 +181,21 @@ def test_page_format_override_and_resolution_line() -> None:
     subject, body = policy.format_resolved(IncidentKind.PREDICT, at=_kst(16, 5))
     assert subject == "[해결됨][kca] 오늘 매수 결정 생성 실패"
     assert body.splitlines() == ["해결됨: 오늘 매수 결정 생성 실패 (16:05 KST 정상 확인, 조치 불필요)"]
+
+
+def test_predict_degraded_pages_ops_kind() -> None:
+    assert policy.classify_run_outcome("predict", "DEGRADED", "decision_bars_acceptance:60of64") is IncidentKind.PREDICT_DEGRADED
+    assert policy.classify_run_outcome("predict", "DEGRADED", "session_shifted") is IncidentKind.PREDICT_DEGRADED
+    assert policy.classify_run_outcome("predict", "NO_DECISION", "calendar_unverified") is IncidentKind.PREDICT
+    assert policy.classify_run_outcome("predict", "OK", "") is None
+
+
+def test_degraded_kind_is_ops_tier() -> None:
+    from src.tools import alerts
+    from src.tools.host_alert_contract import AlertTier, classify_tier
+
+    kind = IncidentKind.PREDICT_DEGRADED
+    tier = classify_tier("kca", kind.value, ops_only=kind.value in alerts._OPS_ONLY_INCIDENT_KINDS)
+
+    assert tier is AlertTier.P2_OPS
+

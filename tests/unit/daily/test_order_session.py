@@ -416,6 +416,17 @@ def runner_states(runner: Runner, day: str, env: str) -> Any:
     return OrderJournal(runner.tmp_path, env, lock_timeout_seconds=5.0).states()
 
 
+def test_entry_ignores_degraded_predict_outcome(mock_binding, runner, monkeypatch) -> None:
+    import src.tools.run_outcome as run_outcome
+
+    monkeypatch.setattr(run_outcome, "load_run_outcomes", lambda _d: {"predict": "DEGRADED"}, raising=False)
+    broker = FakeBroker()
+    report = runner.run("entry", DAY, broker=broker, journal=runner.journal(),
+                        clock=[ts("152700")] * 30, decisions=[three_picks()])
+    assert report.outcome == "OK"
+    assert [i.split(":")[1] for i in broker.submit_calls] == ["005930", "000660", "005380"]
+
+
 def test_seed_caps_capital_below_broker_cash(mock_binding, runner, monkeypatch) -> None:
     from src.config import settings
 

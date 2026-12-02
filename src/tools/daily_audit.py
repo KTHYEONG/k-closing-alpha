@@ -105,7 +105,7 @@ from src.tools.issue_registry import (
 )
 from src.tools.offsite_backup import BACKUP_INFO_ISSUES, REPORT_RELPATH, backup_staleness_issues
 from src.tools.offsite_backup import backup_backlog_info as _backup_backlog_info
-from src.tools.run_outcome import RUN_OUTCOME_OK, load_run_outcomes, record_run_outcome
+from src.tools.run_outcome import RUN_OUTCOME_DEGRADED, RUN_OUTCOME_OK, load_run_outcomes, record_run_outcome
 from src.utils.cli_logging import configure_cli_logging
 
 if TYPE_CHECKING:
@@ -223,7 +223,7 @@ def _price_history_fresh(snapshot_date: str) -> bool:
 def audit_daily_completeness(snapshot_date: str) -> dict[str, bool]:
     """해당 일자의 단계별 산출물 존재 여부를 AUDIT_STEPS 키 bool 딕셔너리로 반환한다.
 
-    존재 판정은 파일/행 존재만으로 하며 값 검증은 하지 않는다. 결정은 영속된 top-k 결정 또는 predict 실행결과 OK(정상 무결정 포함)일 때만 수행으로 인정하고, 페이퍼 무결정 기록은 페이퍼 진입 단계에만 인정한다. paper_exit는 당일 이전 결정의 미청산 로트가 없을 때 True이다.
+    존재 판정은 파일/행 존재만으로 하며 값 검증은 하지 않는다. 결정은 영속된 top-k 결정 또는 predict 실행결과 OK(정상 무결정 포함)·DEGRADED(일부 종목 제외된 결정)일 때만 수행으로 인정하고, 페이퍼 무결정 기록은 페이퍼 진입 단계에만 인정한다. paper_exit는 당일 이전 결정의 미청산 로트가 없을 때 True이다.
 
     Args:
         snapshot_date: 점검 대상일(YYYY-MM-DD, KST).
@@ -255,7 +255,7 @@ def audit_daily_completeness(snapshot_date: str) -> dict[str, bool]:
     return {
         "archive": bool(archive_ok),
         "close_confirmed": bool(close_confirmed_ok),
-        "decision": snapshot_date in topk_dates or outcomes.get("predict") == RUN_OUTCOME_OK,
+        "decision": snapshot_date in topk_dates or outcomes.get("predict") in (RUN_OUTCOME_OK, RUN_OUTCOME_DEGRADED),
         "paper_entry": snapshot_date in entry_dates or snapshot_date in no_decision_dates,
         "paper_exit": not stale_exit,
         "minute_bars": bool(intraday_partition_path(1, snapshot_date, "regular").exists()),

@@ -261,7 +261,7 @@ def post_webhook_text(webhook_url: str, text: str) -> bool:
 
 
 _OPS_ONLY_INCIDENT_KINDS: frozenset[str] = frozenset(
-    {"backup_failing", "krx_deferred_recreate", "vps_disk_watch"}
+    {"backup_failing", "krx_deferred_recreate", "vps_disk_watch", "predict_degraded"}
 )
 
 

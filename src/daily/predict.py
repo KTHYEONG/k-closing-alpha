@@ -3,6 +3,7 @@ import functools
 import logging
 import subprocess
 from collections.abc import Callable, Mapping
+from dataclasses import dataclass
 from datetime import date, datetime
 from pathlib import Path
 from typing import Any
@@ -13,6 +14,7 @@ import pandas as pd
 
 from src import settings
 from src.config.base import RANK_POOL_PARQUET_NAME, TOPK_DECISIONS_PARQUET_NAME
+from src.daily.decision_bars import DEFAULT_DECISION_BARS_CONFIG, DecisionBarsConfig
 from src.data.capture_store import resolve_capture_root as _capture_root
 from src.data.io_utils import (
     ExistingStoreUnreadableError,
@@ -22,7 +24,13 @@ from src.data.io_utils import (
 )
 from src.data.session_calendar import SessionDay, SessionKind, resolve_session_day, trading_session_gate
 from src.data.trading_calendar import DAY_HOLIDAY, DAY_WEEKEND, classify_day
-from src.tools.run_outcome import RUN_OUTCOME_NO_DECISION, RUN_OUTCOME_OK, RUN_OUTCOME_SKIPPED, record_run_outcome
+from src.tools.run_outcome import (
+    RUN_OUTCOME_DEGRADED,
+    RUN_OUTCOME_NO_DECISION,
+    RUN_OUTCOME_OK,
+    RUN_OUTCOME_SKIPPED,
+    record_run_outcome,
+)
 from src.utils.cli_logging import configure_cli_logging
 
 logger = logging.getLogger(__name__)
@@ -293,13 +301,42 @@ def fetch_pool_decision_bars(
     return asyncio.run(_run())
 
 
-def run_topk_ranker_sleeve(decision_date: pd.Timestamp, *, on_failure: Callable[[Exception], None] | None = None, on_rank_pool: Callable[[pd.DataFrame], None] | None = None) -> pd.DataFrame:
+@dataclass(frozen=True)
+class DecisionBarsGateStats:
+    """Decision-bar gate counts of one sleeve run; `requested` is the pool asked, not the admitted set."""
+
+    requested: int
+    accepted: int
+    excluded_admitted: int
+    top_k: int
+
+
+def degraded_reason(
+    stats: DecisionBarsGateStats, n_picks: int, *, config: DecisionBarsConfig = DEFAULT_DECISION_BARS_CONFIG
+) -> str | None:
+    """Return the joined degradation reasons of a decision, or None when its input is healthy."""
+    reasons: list[str] = []
+    if stats.requested > 0 and stats.accepted / stats.requested < config.acceptance_alert_min:
+        reasons.append(f"decision_bars_acceptance:{stats.accepted}of{stats.requested}")
+    if stats.excluded_admitted > 0 and n_picks < stats.top_k:
+        reasons.append(f"picks_short:{n_picks}of{stats.top_k}_excluded:{stats.excluded_admitted}")
+    return ";".join(reasons) or None
+
+
+def run_topk_ranker_sleeve(
+    decision_date: pd.Timestamp,
+    *,
+    on_failure: Callable[[Exception], None] | None = None,
+    on_rank_pool: Callable[[pd.DataFrame], None] | None = None,
+    on_gate_stats: Callable[[DecisionBarsGateStats], None] | None = None,
+) -> pd.DataFrame:
     """자동 top-3 리랭커 슬리브를 실행한다.
 
     Args:
         decision_date: 리랭커 피처에 찍는 결정 일자.
         on_failure: 삼켜진 예외를 받는 콜백(호출자가 실행 결과를 분류할 수 있게 한다).
         on_rank_pool: 전체 랭크풀 예측을 받는 콜백(영속은 호출자가 담당한다).
+        on_gate_stats: PIT-CORE 분기에서 결정 봉 게이트 집계를 한 번 받는 콜백.
 
     Returns:
         등가중 top-k 선정 결과. 저장소에 기록된 ``admitted`` 컬럼을 그대로
@@ -352,14 +389,32 @@ def run_topk_ranker_sleeve(decision_date: pd.Timestamp, *, on_failure: Callable[
             accepted_bars = bars[bars["accepted"]]
             features_df = attach_pit_core_features(features_df, bars=accepted_bars, history=core_history)
         features_df["admitted"] = wide["admitted"].to_numpy()
+        gate_counts: tuple[int, int, int] | None = None
         if pit_core_branch:
+            admitted_before = features_df["admitted"].fillna(False).astype(bool).to_numpy()
             verified_vendor = dict(zip(accepted_bars["symbol"], accepted_bars["vendor"]))
             features_df["decision_bar_vendor"] = features_df["symbol"].map(verified_vendor).fillna("")
             features_df["decision_bar_accepted"] = features_df["symbol"].isin(verified_vendor)
             path_finite = np.isfinite(features_df[list(PIT_CORE_PATH_FEATURES)].to_numpy(dtype=float)).all(axis=1)
             features_df["admitted"] = features_df["admitted"] & features_df["decision_bar_accepted"] & path_finite
+            admitted_after = features_df["admitted"].astype(bool).to_numpy()
+            gate_counts = (
+                len(codes),
+                int(accepted_bars["symbol"].nunique()),
+                int((admitted_before & ~admitted_after).sum()),
+            )
         if "top_k" not in bundle:
             raise ValueError("bundle is missing the certified top_k")
+        if on_gate_stats is not None and gate_counts is not None:
+            requested, accepted, excluded_admitted = gate_counts
+            on_gate_stats(
+                DecisionBarsGateStats(
+                    requested=requested,
+                    accepted=accepted,
+                    excluded_admitted=excluded_admitted,
+                    top_k=int(bundle["top_k"]),
+                )
+            )
         picks = select_topk_equal_weight(features_df, bundle, top_k=int(bundle["top_k"]))
         name_map = dict(
             wide[["종목코드", "종목명"]].itertuples(index=False, name=None)
@@ -470,6 +525,32 @@ def load_topk_decision(decision_date: pd.Timestamp) -> pd.DataFrame:
     return out.drop_duplicates(subset=["symbol"], keep="last").reset_index(drop=True)
 
 
+def _record_sleeve_outcome(
+    record_fn: Callable[..., Any],
+    date_str: str,
+    n_picks: int,
+    gate_stats: list[DecisionBarsGateStats],
+    *,
+    healthy_reason: str,
+) -> None:
+    gate = gate_stats[-1] if gate_stats else None
+    if gate is None or (degraded := degraded_reason(gate, n_picks)) is None:
+        record_fn(RUN_OUTCOME_OK, run_date=date_str, reason=healthy_reason, metrics={"n_picks": n_picks})
+        return
+    reason = f"{healthy_reason};{degraded}" if healthy_reason else degraded
+    record_fn(
+        RUN_OUTCOME_DEGRADED,
+        run_date=date_str,
+        reason=reason,
+        metrics={
+            "n_picks": n_picks,
+            "accepted": gate.accepted,
+            "requested": gate.requested,
+            "excluded_admitted": gate.excluded_admitted,
+        },
+    )
+
+
 def run_automated_topk_decision(
     decision_date: pd.Timestamp,
     *,
@@ -512,7 +593,10 @@ def run_automated_topk_decision(
         return
     failures: list[Exception] = []
     pools: list[pd.DataFrame] = []
-    sleeve_df = run_topk_ranker_sleeve(decision_date, on_failure=failures.append, on_rank_pool=pools.append)
+    gate_stats: list[DecisionBarsGateStats] = []
+    sleeve_df = run_topk_ranker_sleeve(
+        decision_date, on_failure=failures.append, on_rank_pool=pools.append, on_gate_stats=gate_stats.append
+    )
     if failures:
         trading_day = classify_day(date_str, trading_day_fn)
         if trading_day in (DAY_WEEKEND, DAY_HOLIDAY):
@@ -526,7 +610,7 @@ def run_automated_topk_decision(
     if sleeve_df.empty:
         logger.warning("오늘 자동 유니버스 기준 진입 후보 없음(미참여)")
         if record_fn is not None:
-            record_fn(RUN_OUTCOME_OK, run_date=date_str, reason="admitted_below_top_k", metrics={"n_picks": 0})
+            _record_sleeve_outcome(record_fn, date_str, 0, gate_stats, healthy_reason="admitted_below_top_k")
         if pools:
             persist_rank_pool_predictions(decision_date, pools[-1], code_commit=resolve_code_commit())
         return
@@ -535,7 +619,7 @@ def run_automated_topk_decision(
     if pools:
         persist_rank_pool_predictions(decision_date, pools[-1], code_commit=resolve_code_commit())
     if record_fn is not None:
-        record_fn(RUN_OUTCOME_OK, run_date=date_str, reason="", metrics={"n_picks": len(sleeve_df)})
+        _record_sleeve_outcome(record_fn, date_str, len(sleeve_df), gate_stats, healthy_reason="")
     rows = [
         {
             "Code": str(row.get("symbol", "")),
