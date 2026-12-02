@@ -1457,6 +1457,176 @@ def test_run_topk_ranker_sleeve_no_decision_without_index_flag(monkeypatch, capl
     assert any("stage=topk_sleeve" in m and "status=NO_DECISION" in m for m in messages)
 
 
+@pytest.mark.parametrize("live_col", ["kospi_pct", "kosdaq_pct"])
+def test_legacy_bundle_with_single_live_index_column_still_abstains(monkeypatch, live_col) -> None:
+    import numpy as np
+
+    import src.daily.predict as predict_mod
+    from tests.unit.serving.realtime.fixtures import build_fixed_serving_bundle
+
+    wide, _hist, decision = _sleeve_wide_and_history()
+    wide["지수_실패"] = True
+    wide["kospi"] = np.nan
+    wide["kosdaq"] = np.nan
+    wide["v_kospi"] = np.nan
+    bundle = build_fixed_serving_bundle(["chg_ratio", live_col])
+    monkeypatch.setattr(predict_mod, "load_daily_snapshot", lambda _d, **_kw: wide)
+    monkeypatch.setattr(predict_mod, "load_model_bundle", lambda import_dir=None: bundle)
+    failures: list[Exception] = []
+
+    out = predict_mod.run_topk_ranker_sleeve(decision, on_failure=failures.append)
+
+    assert out.empty
+    assert len(failures) == 1
+    assert isinstance(failures[0], ValueError)
+    assert str(failures[0]).startswith("index flag set: 지수_실패 is not False n_bad=4 n_rows=4")
+
+
+def test_bundle_requires_live_index_accepts_array_and_pandas_index() -> None:
+    import numpy as np
+    import pandas as pd
+
+    import src.daily.predict as predict_mod
+    from src.ml.pit_core_features import PIT_CORE_INDEX_LAG_FEATURES
+
+    lag_names = list(PIT_CORE_INDEX_LAG_FEATURES)
+    assert predict_mod.bundle_requires_live_index({"feature_cols": np.array(lag_names)}) is False
+    assert predict_mod.bundle_requires_live_index({"feature_cols": pd.Index(lag_names)}) is False
+    assert predict_mod.bundle_requires_live_index({"feature_cols": np.array([*lag_names, "v_kospi"])}) is True
+    assert predict_mod.bundle_requires_live_index({"feature_cols": np.array([], dtype=object)}) is True
+    assert predict_mod.bundle_requires_live_index({"feature_cols": None}) is True
+    assert predict_mod.bundle_requires_live_index({"feature_cols": 5}) is True
+
+
+def test_pit_core_bundle_ignores_failed_index(monkeypatch, caplog) -> None:
+    import logging
+
+    import numpy as np
+
+    predict_mod, wide, decision = _core_sleeve_patches(
+        monkeypatch, fetch=lambda symbols, _d, _ref: _pool_bars(symbols)
+    )
+    baseline = predict_mod.run_topk_ranker_sleeve(decision)
+
+    wide["지수_실패"] = True
+    wide["kospi"] = np.nan
+    wide["kosdaq"] = np.nan
+    wide["v_kospi"] = np.nan
+    failures: list[Exception] = []
+    with caplog.at_level(logging.WARNING, logger=predict_mod.logger.name):
+        out = predict_mod.run_topk_ranker_sleeve(decision, on_failure=failures.append)
+
+    assert failures == []
+    assert out["symbol"].tolist() == baseline["symbol"].tolist()
+    assert out["pred"].tolist() == baseline["pred"].tolist()
+    ignored = [rec for rec in caplog.records if "stage=index_inputs status=IGNORED" in rec.getMessage()]
+    assert len(ignored) == 1
+
+
+def test_legacy_bundle_with_live_index_still_abstains(monkeypatch) -> None:
+    import numpy as np
+
+    import src.daily.predict as predict_mod
+    from src.ml.topk_contract import FEATURE_COLS
+    from tests.unit.serving.realtime.fixtures import build_fixed_serving_bundle
+
+    wide, _hist, decision = _sleeve_wide_and_history()
+    wide["지수_실패"] = True
+    wide["kospi"] = np.nan
+    wide["kosdaq"] = np.nan
+    wide["v_kospi"] = np.nan
+    bundle = build_fixed_serving_bundle(list(FEATURE_COLS))
+    monkeypatch.setattr(predict_mod, "load_daily_snapshot", lambda _d, **_kw: wide)
+    monkeypatch.setattr(predict_mod, "load_model_bundle", lambda import_dir=None: bundle)
+    failures: list[Exception] = []
+
+    out = predict_mod.run_topk_ranker_sleeve(decision, on_failure=failures.append)
+
+    assert out.empty
+    assert len(failures) == 1
+    assert isinstance(failures[0], ValueError)
+    assert str(failures[0]).startswith("index flag set: 지수_실패 is not False n_bad=4 n_rows=4")
+
+
+def test_bundle_requires_live_index_fails_closed_without_feature_cols() -> None:
+    import src.daily.predict as predict_mod
+
+    assert predict_mod.bundle_requires_live_index({}) is True
+    assert predict_mod.bundle_requires_live_index({"feature_cols": []}) is True
+    assert predict_mod.bundle_requires_live_index({"feature_cols": "kospi_pct"}) is True
+
+
+def test_bundle_requires_live_index_ignores_lag_columns() -> None:
+    import src.daily.predict as predict_mod
+    from src.ml.pit_core_features import PIT_CORE_INDEX_LAG_FEATURES
+
+    assert predict_mod.bundle_requires_live_index({"feature_cols": list(PIT_CORE_INDEX_LAG_FEATURES)}) is False
+    assert predict_mod.bundle_requires_live_index({"feature_cols": [*PIT_CORE_INDEX_LAG_FEATURES, "v_kospi"]}) is True
+
+
+def test_index_input_problem_matches_validate() -> None:
+    import re
+
+    import numpy as np
+    import pandas as pd
+    import pytest
+
+    import src.daily.predict as predict_mod
+
+    usable = pd.DataFrame({"지수_실패": [False, np.bool_(False)], "v_kospi": [15.2, 20.0]})
+    assert predict_mod.index_input_problem(usable) is None
+
+    cases = [
+        pd.DataFrame({"v_kospi": [15.2]}),
+        pd.DataFrame({"지수_실패": [False]}),
+        pd.DataFrame({"지수_실패": [True, False], "v_kospi": [15.2, 15.2]}),
+        pd.DataFrame({"지수_실패": [None, False], "v_kospi": [15.2, 15.2]}),
+        pd.DataFrame({"지수_실패": [False, False], "v_kospi": [float("nan"), 15.2]}),
+        pd.DataFrame({"지수_실패": [False, False], "v_kospi": [0.0, 15.2]}),
+    ]
+    assert predict_mod.index_input_problem(
+        pd.DataFrame({"지수_실패": [True, False], "v_kospi": [15.2, 15.2]})
+    ) == "index flag set: 지수_실패 is not False n_bad=1 n_rows=2"
+    assert predict_mod.index_input_problem(
+        pd.DataFrame({"지수_실패": [False, False], "v_kospi": [float("nan"), 15.2]})
+    ) == "index value invalid: v_kospi non-finite or <= 0 n_bad=1 n_rows=2"
+    assert predict_mod.index_input_problem(pd.DataFrame({"v_kospi": [15.2]})) == (
+        "index flag absent: 지수_실패 column missing n_rows=1"
+    )
+    for frame in cases:
+        problem = predict_mod.index_input_problem(frame)
+        assert problem is not None
+        with pytest.raises(ValueError, match=re.escape(problem)):
+            predict_mod.validate_index_inputs(frame)
+
+
+def test_nan_index_survives_persistence(monkeypatch, tmp_path) -> None:
+    import pandas as pd
+
+    predict_mod, _wide, decision = _core_sleeve_patches(
+        monkeypatch, fetch=lambda symbols, _d, _ref: _pool_bars(symbols)
+    )
+    wide = _wide
+    wide["지수_실패"] = True
+    wide["kospi"] = float("nan")
+    wide["kosdaq"] = float("nan")
+    wide["v_kospi"] = float("nan")
+    pools: list[pd.DataFrame] = []
+    out = predict_mod.run_topk_ranker_sleeve(decision, on_rank_pool=pools.append)
+    assert len(out) == 3 and len(pools) == 1
+
+    monkeypatch.setattr(predict_mod.settings, "PARQUET_DIR", tmp_path)
+    assert predict_mod.persist_rank_pool_predictions(decision, pools[0], code_commit="abc123") == len(pools[0])
+    stored = pd.read_parquet(tmp_path / "rank_pool_predictions.parquet")
+    assert stored[["kospi_pct", "kosdaq_pct", "v_kospi"]].isna().all().all()
+
+    index_cols = [c for c in ("kospi_pct", "kosdaq_pct", "v_kospi") if c in out.columns]
+    assert index_cols
+    assert predict_mod.persist_topk_decision(decision, out) == len(out)
+    saved_picks = pd.read_parquet(tmp_path / "topk_decisions.parquet")
+    assert saved_picks[index_cols].isna().all().all()
+
+
 def test_validate_index_inputs_contract() -> None:
     import numpy as np
     import pandas as pd

@@ -205,38 +205,73 @@ def resolve_code_commit(run_fn: Callable[..., subprocess.CompletedProcess[str]] 
         return "UNKNOWN"
 
 
+def index_input_problem(wide: pd.DataFrame) -> str | None:
+    """Describe why the decision snapshot's market-index inputs are unusable.
+
+    Args:
+        wide: Decision snapshot (Korean columns) as loaded for inference.
+
+    Returns:
+        The failure message, or None when the index inputs are usable.
+    """
+    if "지수_실패" not in wide.columns:
+        return f"index flag absent: 지수_실패 column missing n_rows={len(wide)}"
+    if "v_kospi" not in wide.columns:
+        return f"index value absent: v_kospi column missing n_rows={len(wide)}"
+    bad_flag = 0
+    for value in wide["지수_실패"].tolist():
+        if isinstance(value, (bool, np.bool_)) and bool(value) is False:
+            continue
+        bad_flag += 1
+    if bad_flag:
+        return f"index flag set: 지수_실패 is not False n_bad={bad_flag} n_rows={len(wide)}"
+    coerced = pd.to_numeric(wide["v_kospi"], errors="coerce").to_numpy(dtype=np.float64)
+    bad_value = int((~np.isfinite(coerced) | (coerced <= 0)).sum())
+    if bad_value:
+        return f"index value invalid: v_kospi non-finite or <= 0 n_bad={bad_value} n_rows={len(wide)}"
+    return None
+
+
 def validate_index_inputs(wide: pd.DataFrame) -> None:
     """Fail closed when the decision snapshot's market-index inputs are unusable.
 
     collect.py records every index-fetch failure in 지수_실패 and leaves NaN in
-    kospi/kosdaq/v_kospi. The model was certified only on finite index features,
-    so scoring such a snapshot would rank on an input regime never seen in
-    training; the sleeve must abstain instead.
+    kospi/kosdaq/v_kospi. A bundle that reads those live values must abstain rather
+    than rank on an input regime never seen in training.
 
     Args:
         wide: Decision snapshot (Korean columns) as loaded for inference.
 
     Raises:
-        ValueError: 지수_실패 or v_kospi column is absent; any row's 지수_실패 is
-            not boolean False; any v_kospi is non-finite or <= 0. The message names
-            the failed check and the offending row count.
+        ValueError: The message from index_input_problem.
     """
-    if "지수_실패" not in wide.columns:
-        raise ValueError(f"index flag absent: 지수_실패 column missing n_rows={len(wide)}")
-    if "v_kospi" not in wide.columns:
-        raise ValueError(f"index value absent: v_kospi column missing n_rows={len(wide)}")
-    flag = wide["지수_실패"]
-    bad_flag = 0
-    for value in flag.tolist():
-        if isinstance(value, (bool, np.bool_)) and bool(value) is False:
-            continue
-        bad_flag += 1
-    if bad_flag:
-        raise ValueError(f"index flag set: 지수_실패 is not False n_bad={bad_flag} n_rows={len(wide)}")
-    coerced = pd.to_numeric(wide["v_kospi"], errors="coerce").to_numpy(dtype=np.float64)
-    bad_value = int((~np.isfinite(coerced) | (coerced <= 0)).sum())
-    if bad_value:
-        raise ValueError(f"index value invalid: v_kospi non-finite or <= 0 n_bad={bad_value} n_rows={len(wide)}")
+    problem = index_input_problem(wide)
+    if problem is not None:
+        raise ValueError(problem)
+
+
+def bundle_requires_live_index(bundle: Mapping[str, Any]) -> bool:
+    """Tell whether a bundle scores on live index columns; fails closed when undeclared.
+
+    Args:
+        bundle: Loaded model bundle; its ``feature_cols`` declares the scored features.
+
+    Returns:
+        True when feature_cols is absent, a string, not iterable, or empty, or intersects
+        the live index feature columns.
+    """
+    from src.ml.pit_core_features import INDEX_FEATURE_COLS
+
+    feature_cols = bundle.get("feature_cols")
+    if feature_cols is None or isinstance(feature_cols, (str, bytes)):
+        return True
+    try:
+        names = list(feature_cols)
+    except TypeError:
+        return True
+    if not names:
+        return True
+    return bool(set(names) & set(INDEX_FEATURE_COLS))
 
 
 def fetch_pool_decision_bars(
@@ -270,8 +305,9 @@ def run_topk_ranker_sleeve(decision_date: pd.Timestamp, *, on_failure: Callable[
         등가중 top-k 선정 결과. 저장소에 기록된 ``admitted`` 컬럼을 그대로
         사용하며 재계산하지 않는다. 번들이 없거나 wide 단면이 비정상이거나
         price_history 가 없거나 직전 거래일까지 갱신되지 않았거나 지수 입력이
-        fail-closed 조건(지수_실패/v_kospi)에 걸리면 경고를 남기고 빈 프레임을
-        반환한다.
+        라이브 지수 피처를 읽는 번들에서 fail-closed 조건(지수_실패/v_kospi)에 걸리면
+        경고를 남기고 빈 프레임을 반환한다. 지수 피처를 읽지 않는 번들은 지수 입력
+        문제를 경고로만 남기고 진행한다.
     """
     try:
         from src.ml import topk_history_features
@@ -289,7 +325,10 @@ def run_topk_ranker_sleeve(decision_date: pd.Timestamp, *, on_failure: Callable[
         inference_started_at = datetime.now(ZoneInfo("Asia/Seoul"))
         wide = restrict_to_rank_pool(load_daily_snapshot(decision_date, available_by=inference_started_at), decision_date)
         bundle = load_model_bundle(import_dir=TOPK_RANKER_BUNDLE_DIR)
-        validate_index_inputs(wide)
+        if bundle_requires_live_index(bundle):
+            validate_index_inputs(wide)
+        elif (index_problem := index_input_problem(wide)) is not None:
+            logger.warning("[DATA] stage=index_inputs status=IGNORED reason=%s", index_problem)
         # 번들이 선언한 피처가 이력 피처를 요구할 때만 price_history 를 읽는다
         price_history = None
         if set(bundle.get("feature_cols", [])) & (set(topk_history_features.TOPK_HISTORY_FEATURE_COLS) | set(topk_history_features.TOPK_FLOW_FEATURE_COLS)):
