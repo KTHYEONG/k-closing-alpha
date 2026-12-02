@@ -24,7 +24,9 @@ def _ref(ratio: float, starts: list[str] = ALL_MINUTE_STARTS) -> float:
     return MINUTE_VOLUME * len(starts) / ratio
 
 
-def _payload(vendor: str, *, starts: list[str] = ALL_MINUTE_STARTS, minute_volume: int = MINUTE_VOLUME) -> dict[str, Any]:
+def _payload(
+    vendor: str, *, starts: list[str] = ALL_MINUTE_STARTS, minute_volume: int = MINUTE_VOLUME
+) -> dict[str, Any]:
     per_minute = str(minute_volume)
     if vendor == "kiwoom":
         rows = [
@@ -80,10 +82,29 @@ def _clock(hh: int = 15, mm: int = 21, ss: int = 0, micro: int = 0):
     return lambda: datetime(2026, 9, 9, hh, mm, ss, micro, tzinfo=SEOUL)
 
 
-def _run(clients: dict[str, Any], symbols: list[str], *, reference=None, now_fn=None, config=None) -> pd.DataFrame:
+class _SleepRecorder:
+    def __init__(self) -> None:
+        self.calls: list[float] = []
+
+    async def __call__(self, seconds: float) -> None:
+        self.calls.append(seconds)
+
+
+def _run(
+    clients: dict[str, Any],
+    symbols: list[str],
+    *,
+    reference=None,
+    now_fn=None,
+    config=None,
+    sleep_fn=None,
+) -> pd.DataFrame:
     kwargs: dict[str, Any] = {
-        "reference_volume": {"000001": _ref(1.0), "000002": _ref(1.0), "000003": _ref(1.0)} if reference is None else reference,
+        "reference_volume": {"000001": _ref(1.0), "000002": _ref(1.0), "000003": _ref(1.0)}
+        if reference is None
+        else reference,
         "now_fn": now_fn or _clock(),
+        "sleep_fn": sleep_fn or _SleepRecorder(),
     }
     if config is not None:
         kwargs["config"] = config
@@ -217,12 +238,54 @@ def test_reference_unavailable_rejected() -> None:
 
 def test_window_and_zero_volume_filtered() -> None:
     rows = [
-        {"cntr_tm": f"{DATE_YMD}083000", "open_pric": "1", "high_pric": "1", "low_pric": "1", "cur_prc": "1", "trde_qty": "100"},
-        {"cntr_tm": f"{DATE_YMD}090000", "open_pric": "1", "high_pric": "1", "low_pric": "1", "cur_prc": "1", "trde_qty": "100"},
-        {"cntr_tm": f"{DATE_YMD}151800", "open_pric": "1", "high_pric": "1", "low_pric": "1", "cur_prc": "1", "trde_qty": "0"},
-        {"cntr_tm": f"{DATE_YMD}151900", "open_pric": "1", "high_pric": "1", "low_pric": "1", "cur_prc": "1", "trde_qty": "100"},
-        {"cntr_tm": f"{DATE_YMD}152000", "open_pric": "1", "high_pric": "1", "low_pric": "1", "cur_prc": "1", "trde_qty": "100"},
-        {"cntr_tm": f"{DATE_YMD}153000", "open_pric": "1", "high_pric": "1", "low_pric": "1", "cur_prc": "1", "trde_qty": "100"},
+        {
+            "cntr_tm": f"{DATE_YMD}083000",
+            "open_pric": "1",
+            "high_pric": "1",
+            "low_pric": "1",
+            "cur_prc": "1",
+            "trde_qty": "100",
+        },
+        {
+            "cntr_tm": f"{DATE_YMD}090000",
+            "open_pric": "1",
+            "high_pric": "1",
+            "low_pric": "1",
+            "cur_prc": "1",
+            "trde_qty": "100",
+        },
+        {
+            "cntr_tm": f"{DATE_YMD}151800",
+            "open_pric": "1",
+            "high_pric": "1",
+            "low_pric": "1",
+            "cur_prc": "1",
+            "trde_qty": "0",
+        },
+        {
+            "cntr_tm": f"{DATE_YMD}151900",
+            "open_pric": "1",
+            "high_pric": "1",
+            "low_pric": "1",
+            "cur_prc": "1",
+            "trde_qty": "100",
+        },
+        {
+            "cntr_tm": f"{DATE_YMD}152000",
+            "open_pric": "1",
+            "high_pric": "1",
+            "low_pric": "1",
+            "cur_prc": "1",
+            "trde_qty": "100",
+        },
+        {
+            "cntr_tm": f"{DATE_YMD}153000",
+            "open_pric": "1",
+            "high_pric": "1",
+            "low_pric": "1",
+            "cur_prc": "1",
+            "trde_qty": "100",
+        },
     ]
     kiwoom = FakeVendor({"000001": {"rt_cd": "0", "output2": rows}})
 
@@ -291,7 +354,9 @@ def test_vendor_exception_logged_by_type_only(caplog) -> None:
     with caplog.at_level(logging.WARNING, logger=db.logger.name):
         _run({"kiwoom": kiwoom}, ["000002"])
 
-    assert any("symbol=000002 vendor=kiwoom status=FAILED reason=RuntimeError" in r.getMessage() for r in caplog.records)
+    assert any(
+        "symbol=000002 vendor=kiwoom status=FAILED reason=RuntimeError" in r.getMessage() for r in caplog.records
+    )
 
 
 def test_clock_preconditions() -> None:
@@ -323,10 +388,24 @@ def test_fetch_with_no_symbols_returns_empty_frame() -> None:
         {"volume_ratio_max": 0.999},
         {"fallback_reserve_seconds": 0.0},
         {"fallback_reserve_seconds": math.nan},
+        {"max_retry_rounds": -1},
+        {"max_retry_rounds": True},
+        {"retry_pause_seconds": 0.0},
+        {"retry_pause_seconds": -1.0},
+        {"retry_pause_seconds": math.nan},
+        {"retry_pause_seconds": math.inf},
+        {"stage_timeout_seconds": 0.0},
+        {"stage_timeout_seconds": -1.0},
+        {"stage_timeout_seconds": math.nan},
+        {"stage_timeout_seconds": math.inf},
+        {"stage_timeout_seconds": True},
     ],
 )
 def test_config_bounds_rejected(kwargs: dict[str, Any]) -> None:
-    with pytest.raises(ValueError, match=r"vendor_chain|volume ratio|fallback_reserve"):
+    with pytest.raises(
+        ValueError,
+        match=r"vendor_chain|volume ratio|fallback_reserve|max_retry_rounds|retry_pause_seconds|stage_timeout_seconds",
+    ):
         db.DecisionBarsConfig(**kwargs)
 
 
@@ -451,3 +530,333 @@ def test_all_vendors_empty_returns_typed_frame() -> None:
     assert bars["volume_ratio"].dtype == float
     assert bars["end_min"].dtype == "int64"
     assert bars[bars["accepted"]].columns.tolist() == list(db.DECISION_BARS_COLUMNS)
+
+
+_HANG = object()
+
+
+class _Scripted:
+    """Per-symbol response script: each call pops the next step, the last step repeats."""
+
+    def __init__(self, scripts: dict[str, list[Any]]) -> None:
+        self.scripts = {code: list(steps) for code, steps in scripts.items()}
+        self.calls: list[tuple[str, str]] = []
+
+    async def _respond(self, code: str, ymd: str) -> dict[str, Any]:
+        self.calls.append((code, ymd))
+        queue = self.scripts.get(code, [{"rt_cd": "0", "output2": []}])
+        step = queue.pop(0) if len(queue) > 1 else queue[0]
+        if step is _HANG:
+            await asyncio.Event().wait()
+        if isinstance(step, Exception):
+            raise step
+        return step
+
+    async def get_krx_minute_chart(self, session, code, ymd):
+        return await self._respond(code, ymd)
+
+    async def get_minute_chart(self, session, code, ymd):
+        return await self._respond(code, ymd)
+
+
+def _short(vendor: str = "kiwoom") -> dict[str, Any]:
+    return _payload(vendor, starts=ALL_MINUTE_STARTS[:-30])
+
+
+def _full(vendor: str = "kiwoom") -> dict[str, Any]:
+    return _payload(vendor)
+
+
+def _rejected_gate(bars: pd.DataFrame, symbol: str) -> dict[str, Any]:
+    return bars[bars["symbol"] == symbol].iloc[0].to_dict()
+
+
+def test_retry_recovers_short_then_full(caplog) -> None:
+    kiwoom = _Scripted({"000001": [_short(), _full()]})
+    sleeps = _SleepRecorder()
+
+    with caplog.at_level(logging.INFO, logger=db.logger.name):
+        bars = _run({"kiwoom": kiwoom}, ["000001"], reference={"000001": _ref(1.0)}, sleep_fn=sleeps)
+
+    assert _accepted(bars)["vendor"].tolist() == ["kiwoom"] * len(ALL_MINUTE_STARTS)
+    assert kiwoom.calls == [("000001", DATE_YMD)] * 2
+    assert sleeps.calls == [5.0]
+    assert any("rounds=1" in r.getMessage() for r in caplog.records)
+
+
+def test_retry_cycles_to_the_other_vendor() -> None:
+    kiwoom = _Scripted({"000001": [_short("kiwoom")]})
+    dbsec = _Scripted({"000001": [_short("dbsec"), _full("dbsec")]})
+
+    bars = _run(
+        {"kiwoom": kiwoom, "dbsec": dbsec},
+        ["000001"],
+        reference={"000001": _ref(1.0)},
+    )
+
+    assert set(_accepted(bars)["vendor"]) == {"dbsec"}
+    assert kiwoom.calls == [("000001", DATE_YMD)] * 2
+    assert dbsec.calls == [("000001", DATE_YMD)] * 2
+
+
+def test_non_transient_verdicts_are_not_retried() -> None:
+    kiwoom = _Scripted({"000001": [_payload("kiwoom", minute_volume=140)], "000002": [_payload("kiwoom")]})
+    dbsec = _Scripted({"000001": [_payload("dbsec", minute_volume=130)], "000002": [_payload("dbsec")]})
+    sleeps = _SleepRecorder()
+
+    bars = _run(
+        {"kiwoom": kiwoom, "dbsec": dbsec},
+        ["000001"],
+        reference={"000001": _ref(1.0)},
+        sleep_fn=sleeps,
+    )
+    assert not bars["accepted"].any()
+    assert len(kiwoom.calls) == 1 and len(dbsec.calls) == 1
+    assert sleeps.calls == []
+
+    bad_price = _payload("kiwoom")
+    bad_price["output2"][100]["open_pric"] = "0"
+    kiwoom = _Scripted({"000001": [bad_price]})
+    reference_gap = _Scripted({"000001": [_payload("dbsec")]})
+    sleeps = _SleepRecorder()
+    _run({"kiwoom": kiwoom, "dbsec": reference_gap}, ["000001"], reference={"000001": math.nan}, sleep_fn=sleeps)
+    assert len(kiwoom.calls) == 1 and len(reference_gap.calls) == 1
+    assert sleeps.calls == []
+
+
+def test_retry_is_vendor_specific() -> None:
+    kiwoom = _Scripted({"000001": [_payload("kiwoom", minute_volume=140)]})
+    dbsec = _Scripted({"000001": [_short("dbsec"), _full("dbsec")]})
+
+    bars = _run({"kiwoom": kiwoom, "dbsec": dbsec}, ["000001"], reference={"000001": _ref(1.0)})
+
+    assert len(kiwoom.calls) == 1
+    assert len(dbsec.calls) == 2
+    assert set(_accepted(bars)["vendor"]) == {"dbsec"}
+
+
+def test_rounds_are_bounded() -> None:
+    kiwoom = _Scripted({"000001": [_short()]})
+    sleeps = _SleepRecorder()
+    config = db.DecisionBarsConfig(vendor_chain=("kiwoom",), max_retry_rounds=3)
+
+    bars = _run({"kiwoom": kiwoom}, ["000001"], reference={"000001": _ref(1.0)}, config=config, sleep_fn=sleeps)
+
+    assert len(kiwoom.calls) == 1 + 3
+    assert sleeps.calls == [5.0] * 3
+    assert not bars["accepted"].any()
+    row = _rejected_gate(bars, "000001")
+    assert row["volume_ratio"] == pytest.approx(len(ALL_MINUTE_STARTS[:-30]) / len(ALL_MINUTE_STARTS), rel=1e-9)
+
+
+def test_max_retry_rounds_zero_is_single_pass() -> None:
+    kiwoom = _Scripted({"000001": [_short()]})
+    dbsec = _Scripted({"000001": [_short("dbsec")]})
+    sleeps = _SleepRecorder()
+    config = db.DecisionBarsConfig(max_retry_rounds=0)
+
+    _run(
+        {"kiwoom": kiwoom, "dbsec": dbsec}, ["000001"], reference={"000001": _ref(1.0)}, config=config, sleep_fn=sleeps
+    )
+
+    assert len(kiwoom.calls) == 1 and len(dbsec.calls) == 1
+    assert sleeps.calls == []
+
+
+def test_pause_never_crosses_the_deadline(caplog) -> None:
+    kiwoom = _Scripted({"000001": [_short()]})
+    sleeps = _SleepRecorder()
+    config = db.DecisionBarsConfig(retry_pause_seconds=5.0)
+
+    with caplog.at_level(logging.INFO, logger=db.logger.name):
+        bars = _run(
+            {"kiwoom": kiwoom},
+            ["000001"],
+            reference={"000001": _ref(1.0)},
+            now_fn=_clock(15, 25, 57),
+            config=config,
+            sleep_fn=sleeps,
+        )
+
+    assert len(kiwoom.calls) == 1
+    assert sleeps.calls == []
+    assert not bars["accepted"].any()
+    assert not any("stage=decision_bars_round" in r.getMessage() for r in caplog.records)
+
+
+def test_accepted_names_are_never_refetched() -> None:
+    kiwoom = _Scripted({"000001": [_full()], "000002": [_short(), _full()]})
+
+    _run({"kiwoom": kiwoom}, ["000001", "000002"], reference={"000001": _ref(1.0), "000002": _ref(1.0)})
+
+    assert kiwoom.calls.count(("000001", DATE_YMD)) == 1
+    assert kiwoom.calls.count(("000002", DATE_YMD)) == 2
+
+
+def test_exception_and_empty_payload_are_transient(caplog) -> None:
+    kiwoom = _Scripted({"000001": [RuntimeError("socket reset"), _full()]})
+    sleeps = _SleepRecorder()
+
+    with caplog.at_level(logging.INFO, logger=db.logger.name):
+        bars = _run({"kiwoom": kiwoom}, ["000001"], sleep_fn=sleeps)
+
+    assert bars["accepted"].all()
+    assert len(kiwoom.calls) == 2
+    assert sleeps.calls == [5.0]
+    messages = [r.getMessage() for r in caplog.records]
+    assert any("reason=RuntimeError" in m for m in messages)
+    assert not any("socket reset" in m for m in messages)
+
+
+def test_hung_retry_call_is_cancelled_at_the_stage_budget(caplog) -> None:
+    kiwoom = _Scripted({"000001": [_short(), _full()], "000002": [_short(), _HANG]})
+    config = db.DecisionBarsConfig(fallback_reserve_seconds=1.0, retry_pause_seconds=0.5)
+    clock = _real_clock(4.0)
+
+    with caplog.at_level(logging.INFO, logger=db.logger.name):
+        bars = _run(
+            {"kiwoom": kiwoom, "dbsec": FakeVendor()},
+            ["000001", "000002"],
+            reference={"000001": _ref(1.0), "000002": _ref(1.0)},
+            now_fn=clock,
+            config=config,
+        )
+
+    assert clock() < datetime(2026, 9, 9, 15, 26, 0, tzinfo=SEOUL)
+    assert set(_accepted(bars)["symbol"]) == {"000001"}
+    assert any("deadline_hit=True" in r.getMessage() for r in caplog.records)
+
+
+def test_round_and_gate_log_lines(caplog) -> None:
+    kiwoom = _Scripted({"000001": [_short(), _full()]})
+
+    with caplog.at_level(logging.INFO, logger=db.logger.name):
+        _run({"kiwoom": kiwoom}, ["000001"], reference={"000001": _ref(1.0)})
+
+    messages = [r.getMessage() for r in caplog.records]
+    round_lines = [m for m in messages if m.startswith("[DATA] stage=decision_bars_round ")]
+    assert len(round_lines) == 1
+    assert "date=2026-09-09 round=1 retried=1 accepted=1 remaining_s=" in round_lines[0]
+    gate = [m for m in messages if m.startswith("[DATA] stage=decision_bars_gate ")]
+    assert len(gate) == 1 and gate[0].endswith("rounds=1")
+
+
+class _StepClock:
+    def __init__(self, start: datetime) -> None:
+        self.now = start
+
+    def __call__(self) -> datetime:
+        return self.now
+
+    def advancing(self, seconds: float):
+        async def sleep(_: float) -> None:
+            self.now += timedelta(seconds=seconds)
+
+        return sleep
+
+
+@pytest.mark.parametrize(
+    ("first", "reference"),
+    [
+        (_short(), _ref(1.0)),
+        (_payload("kiwoom", starts=ALL_MINUTE_STARTS[:-1]), _ref(0.997, ALL_MINUTE_STARTS[:-1])),
+        ({"rt_cd": "0", "output2": []}, _ref(1.0)),
+    ],
+    ids=["short", "stale_tail", "no_bars"],
+)
+def test_transient_verdicts_recover_on_later_round(first: dict[str, Any], reference: float) -> None:
+    kiwoom = _Scripted({"000001": [first, _full()]})
+    sleeps = _SleepRecorder()
+
+    bars = _run({"kiwoom": kiwoom}, ["000001"], reference={"000001": reference}, sleep_fn=sleeps)
+
+    assert bars["accepted"].all()
+    assert len(kiwoom.calls) == 2
+    assert sleeps.calls == [5.0]
+
+
+def test_missing_reference_is_not_retried_even_for_transient_verdict() -> None:
+    kiwoom = _Scripted({"000001": [{"rt_cd": "0", "output2": []}, _full()]})
+    sleeps = _SleepRecorder()
+
+    bars = _run({"kiwoom": kiwoom}, ["000001"], reference={"000001": math.nan}, sleep_fn=sleeps)
+
+    assert not bars["accepted"].any()
+    assert len(kiwoom.calls) == 1
+    assert sleeps.calls == []
+
+
+def test_hung_call_is_capped_so_retries_still_run(caplog) -> None:
+    kiwoom = _Scripted({"000001": [_full()], "000002": [_HANG, _full()]})
+    config = db.DecisionBarsConfig(vendor_chain=("kiwoom",), stage_timeout_seconds=1.0)
+
+    with caplog.at_level(logging.INFO, logger=db.logger.name):
+        bars = _run(
+            {"kiwoom": kiwoom},
+            ["000001", "000002"],
+            reference={"000001": _ref(1.0), "000002": _ref(1.0)},
+            now_fn=_real_clock(30.0),
+            config=config,
+        )
+
+    assert set(_accepted(bars)["symbol"]) == {"000001", "000002"}
+    gate = [r.getMessage() for r in caplog.records if "stage=decision_bars_gate" in r.getMessage()]
+    assert len(gate) == 1 and "deadline_hit=False" in gate[0] and gate[0].endswith("rounds=1")
+
+
+def test_stage_cap_is_not_applied_without_retry_rounds(caplog) -> None:
+    kiwoom = _Scripted({"000001": [_HANG]})
+    config = db.DecisionBarsConfig(vendor_chain=("kiwoom",), max_retry_rounds=0, stage_timeout_seconds=1.0)
+
+    with caplog.at_level(logging.INFO, logger=db.logger.name):
+        bars = _run(
+            {"kiwoom": kiwoom},
+            ["000001"],
+            reference={"000001": _ref(1.0)},
+            now_fn=_real_clock(2.0),
+            config=config,
+        )
+
+    assert not bars["accepted"].any()
+    assert any("deadline_hit=True" in r.getMessage() for r in caplog.records)
+
+
+def test_retry_rows_carry_their_own_attempt_time() -> None:
+    start = datetime(2026, 9, 9, 15, 21, 0, tzinfo=SEOUL)
+    clock = _StepClock(start)
+    kiwoom = _Scripted({"000001": [_short(), _full()]})
+
+    bars = _run(
+        {"kiwoom": kiwoom},
+        ["000001"],
+        reference={"000001": _ref(1.0)},
+        now_fn=clock,
+        sleep_fn=clock.advancing(10.0),
+    )
+
+    accepted = _accepted(bars)
+    assert len(accepted) == len(ALL_MINUTE_STARTS)
+    assert set(accepted["fetched_at"]) == {start + timedelta(seconds=10)}
+
+
+def test_round_without_launches_is_not_counted(caplog) -> None:
+    start = datetime(2026, 9, 9, 15, 25, 50, tzinfo=SEOUL)
+    clock = _StepClock(start)
+    kiwoom = _Scripted({"000001": [_short()]})
+    config = db.DecisionBarsConfig(vendor_chain=("kiwoom",), retry_pause_seconds=5.0)
+
+    with caplog.at_level(logging.INFO, logger=db.logger.name):
+        bars = _run(
+            {"kiwoom": kiwoom},
+            ["000001"],
+            reference={"000001": _ref(1.0)},
+            now_fn=clock,
+            sleep_fn=clock.advancing(20.0),
+            config=config,
+        )
+
+    messages = [r.getMessage() for r in caplog.records]
+    assert not any("stage=decision_bars_round" in m for m in messages)
+    assert any("deadline_hit=True" in m and m.endswith("rounds=0") for m in messages)
+    assert not bars["accepted"].any()
+    assert len(kiwoom.calls) == 1

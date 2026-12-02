@@ -5,8 +5,8 @@ from __future__ import annotations
 import asyncio
 import logging
 import math
-from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
+from collections.abc import Awaitable, Callable, Mapping, Sequence
+from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -31,6 +31,7 @@ DECISION_BARS_COLUMNS: tuple[str, ...] = (
 _WINDOW_COLUMNS: tuple[str, ...] = ("symbol", "end_min", "open", "high", "low", "close", "volume", "vendor")
 _CHAIN_VENDORS: frozenset[str] = frozenset({"kiwoom", "dbsec"})
 _CANCEL_UNWIND_SECONDS: float = 1.0
+_TRANSIENT_VERDICTS: frozenset[str] = frozenset({"no_bars", "short", "stale_tail"})
 
 
 @dataclass(frozen=True)
@@ -40,6 +41,9 @@ class DecisionBarsConfig:
     volume_ratio_max: float = 1.005
     volume_ratio_complete: float = 0.999
     fallback_reserve_seconds: float = 90.0
+    max_retry_rounds: int = 6
+    retry_pause_seconds: float = 5.0
+    stage_timeout_seconds: float = 75.0
 
     def __post_init__(self) -> None:
         if (
@@ -52,6 +56,24 @@ class DecisionBarsConfig:
             raise ValueError("volume ratio bounds must satisfy 0 < min <= complete <= 1 <= max")
         if not math.isfinite(self.fallback_reserve_seconds) or self.fallback_reserve_seconds <= 0:
             raise ValueError("fallback_reserve_seconds must be finite and positive")
+        if (
+            isinstance(self.max_retry_rounds, bool)
+            or not isinstance(self.max_retry_rounds, int)
+            or self.max_retry_rounds < 0
+        ):
+            raise ValueError("max_retry_rounds must be a non-negative int")
+        if (
+            isinstance(self.retry_pause_seconds, bool)
+            or not math.isfinite(self.retry_pause_seconds)
+            or self.retry_pause_seconds <= 0
+        ):
+            raise ValueError("retry_pause_seconds must be finite and positive")
+        if (
+            isinstance(self.stage_timeout_seconds, bool)
+            or not math.isfinite(self.stage_timeout_seconds)
+            or self.stage_timeout_seconds <= 0
+        ):
+            raise ValueError("stage_timeout_seconds must be finite and positive")
 
 
 DEFAULT_DECISION_BARS_CONFIG: DecisionBarsConfig = DecisionBarsConfig()
@@ -63,6 +85,25 @@ class _Attempt:
     verdict: str
     ratio: float
     window: pd.DataFrame
+    fetched_at: datetime
+
+
+@dataclass
+class _Ledger:
+    accepted: dict[str, _Attempt] = field(default_factory=dict)
+    rejected: dict[str, _Attempt] = field(default_factory=dict)
+    last_attempt: dict[str, _Attempt] = field(default_factory=dict)
+    latest_verdict: dict[tuple[str, str], str] = field(default_factory=dict)
+    deadline_hit: bool = False
+    rounds: int = 0
+
+
+def _is_retryable(ledger: _Ledger, code: str, vendor: str, reference_volume: Mapping[str, float]) -> bool:
+    reference = reference_volume.get(code)
+    if reference is None or not math.isfinite(reference) or reference <= 0:
+        return False
+    verdict = ledger.latest_verdict.get((code, vendor))
+    return verdict is None or verdict in _TRANSIENT_VERDICTS
 
 
 def _seoul_now() -> datetime:
@@ -157,6 +198,7 @@ async def _stage_symbol(
     decision_date: pd.Timestamp,
     reference: float | None,
     config: DecisionBarsConfig,
+    clock: Callable[[], datetime],
 ) -> _Attempt:
     try:
         payload = await _request(client, vendor, session, code, decision_date.strftime("%Y%m%d"))
@@ -170,11 +212,70 @@ async def _stage_symbol(
         )
         window = _empty_window()
     verdict, ratio = evaluate_bar_basis(window, reference, config=config)
-    return _Attempt(vendor=vendor, verdict=verdict, ratio=ratio, window=window)
+    return _Attempt(vendor=vendor, verdict=verdict, ratio=ratio, window=window, fetched_at=clock())
 
 
 def _stamp(window: pd.DataFrame, fetched_at: datetime, ratio: float, accepted: bool) -> pd.DataFrame:
     return window.assign(fetched_at=fetched_at, volume_ratio=ratio, accepted=accepted)[list(DECISION_BARS_COLUMNS)]
+
+
+async def _run_stages(
+    ledger: _Ledger,
+    clients: Mapping[str, Any],
+    session: aiohttp.ClientSession,
+    day: pd.Timestamp,
+    present: Sequence[str],
+    candidates: Mapping[str, Sequence[str]],
+    reference_volume: Mapping[str, float],
+    config: DecisionBarsConfig,
+    clock: Callable[[], datetime],
+    deadline: datetime,
+) -> int:
+    launched = 0
+    for index, vendor in enumerate(present):
+        pending = [code for code in candidates[vendor] if code not in ledger.accepted]
+        if not pending:
+            continue
+        remaining = (deadline - clock()).total_seconds()
+        if remaining <= 0:
+            ledger.deadline_hit = True
+            break
+        later = sum(
+            1 for other in present[index + 1 :] if any(code not in ledger.accepted for code in candidates[other])
+        )
+        stage_wait = (
+            remaining
+            if later == 0
+            else max(remaining - config.fallback_reserve_seconds * later, remaining / (later + 1))
+        )
+        capped = config.max_retry_rounds > 0 and config.stage_timeout_seconds < stage_wait
+        tasks = {
+            code: asyncio.ensure_future(
+                _stage_symbol(clients[vendor], vendor, session, code, day, reference_volume.get(code), config, clock)
+            )
+            for code in pending
+        }
+        launched += len(tasks)
+        done, not_done = await asyncio.wait(
+            tasks.values(), timeout=config.stage_timeout_seconds if capped else stage_wait
+        )
+        for task in not_done:
+            task.cancel()
+        if not_done:
+            if not capped:
+                ledger.deadline_hit = True
+            await asyncio.wait(not_done, timeout=_CANCEL_UNWIND_SECONDS)
+        for code, task in tasks.items():
+            if task not in done:
+                continue
+            attempt = task.result()
+            ledger.last_attempt[code] = attempt
+            ledger.latest_verdict[(code, vendor)] = attempt.verdict
+            if attempt.verdict == "ok":
+                ledger.accepted[code] = attempt
+            elif not attempt.window.empty:
+                ledger.rejected[code] = attempt
+    return launched
 
 
 async def fetch_decision_bars(
@@ -186,13 +287,17 @@ async def fetch_decision_bars(
     reference_volume: Mapping[str, float],
     config: DecisionBarsConfig = DEFAULT_DECISION_BARS_CONFIG,
     now_fn: Callable[[], datetime] | None = None,
+    sleep_fn: Callable[[float], Awaitable[None]] | None = None,
 ) -> pd.DataFrame:
     """Return decision-date bars ending at or before 15:20, one vendor per symbol, each stamped with its basis gate.
+
+    Transiently rejected names are retried in bounded rounds until the fetch deadline; non-transient verdicts stay final.
 
     Raises:
         ValueError: When the clock is not on decision_date or before 15:20:00 (the 15:20 bar is not final).
     """
     clock = now_fn or _seoul_now
+    pause = sleep_fn or asyncio.sleep
     now = clock()
     if now.date() != pd.Timestamp(decision_date).date():
         raise ValueError(f"clock {now.date()} is not on decision date {pd.Timestamp(decision_date).date()}")
@@ -200,63 +305,59 @@ async def fetch_decision_bars(
         raise ValueError("15:20 bar is not final yet")
 
     deadline_hms = datetime.strptime(DECISION_BARS_FETCH_DEADLINE_HHMMSS, "%H%M%S").time()
-    deadline = now.replace(hour=deadline_hms.hour, minute=deadline_hms.minute, second=deadline_hms.second, microsecond=0)
+    deadline = now.replace(
+        hour=deadline_hms.hour, minute=deadline_hms.minute, second=deadline_hms.second, microsecond=0
+    )
     day = pd.Timestamp(decision_date)
     codes = list(dict.fromkeys(str(s).zfill(6) for s in symbols))
 
-    accepted: dict[str, _Attempt] = {}
-    rejected: dict[str, _Attempt] = {}
-    last_attempt: dict[str, _Attempt] = {}
-    deadline_hit = False
+    ledger = _Ledger()
     present = [vendor for vendor in config.vendor_chain if vendor in clients]
-    for index, vendor in enumerate(present):
-        later = len(present) - index - 1
-        pending = [code for code in codes if code not in accepted]
-        if not pending:
-            break
-        remaining = (deadline - clock()).total_seconds()
-        if remaining <= 0:
-            deadline_hit = True
-            break
-        stage_wait = (
-            remaining
-            if later == 0
-            else max(remaining - config.fallback_reserve_seconds * later, remaining / (later + 1))
-        )
-        tasks = {
-            code: asyncio.ensure_future(
-                _stage_symbol(clients[vendor], vendor, session, code, day, reference_volume.get(code), config)
-            )
-            for code in pending
+    await _run_stages(
+        ledger, clients, session, day, present, dict.fromkeys(present, codes), reference_volume, config, clock, deadline
+    )
+    for round_no in range(1, config.max_retry_rounds + 1):
+        candidates = {
+            vendor: [
+                code
+                for code in codes
+                if code not in ledger.accepted and _is_retryable(ledger, code, vendor, reference_volume)
+            ]
+            for vendor in present
         }
-        done, not_done = await asyncio.wait(tasks.values(), timeout=stage_wait)
-        for task in not_done:
-            task.cancel()
-        if not_done:
-            deadline_hit = True
-            await asyncio.wait(not_done, timeout=_CANCEL_UNWIND_SECONDS)
-        for code, task in tasks.items():
-            if task not in done:
-                continue
-            attempt = task.result()
-            last_attempt[code] = attempt
-            if attempt.verdict == "ok":
-                accepted[code] = attempt
-            elif not attempt.window.empty:
-                rejected[code] = attempt
+        if not any(candidates.values()):
+            break
+        if (deadline - clock()).total_seconds() <= config.retry_pause_seconds:
+            break
+        await pause(config.retry_pause_seconds)
+        retried = await _run_stages(
+            ledger, clients, session, day, present, candidates, reference_volume, config, clock, deadline
+        )
+        if retried == 0:
+            break
+        ledger.rounds = round_no
+        logger.info(
+            "[DATA] stage=decision_bars_round date=%s round=%d retried=%d accepted=%d remaining_s=%.1f",
+            day.strftime("%Y-%m-%d"),
+            round_no,
+            retried,
+            len(ledger.accepted),
+            (deadline - clock()).total_seconds(),
+        )
 
-    fetched_at = now
     frames: list[pd.DataFrame] = []
     for code in codes:
-        if code in accepted:
-            attempt = accepted[code]
-            frames.append(_stamp(attempt.window, fetched_at, attempt.ratio, True))
-        elif code in rejected:
-            attempt = rejected[code]
-            frames.append(_stamp(attempt.window, fetched_at, attempt.ratio, False))
-        if code not in accepted:
+        if code in ledger.accepted:
+            attempt = ledger.accepted[code]
+            frames.append(_stamp(attempt.window, attempt.fetched_at, attempt.ratio, True))
+        elif code in ledger.rejected:
+            attempt = ledger.rejected[code]
+            frames.append(_stamp(attempt.window, attempt.fetched_at, attempt.ratio, False))
+        if code not in ledger.accepted:
             verdict, ratio = (
-                (last_attempt[code].verdict, last_attempt[code].ratio) if code in last_attempt else ("not_fetched", math.nan)
+                (ledger.last_attempt[code].verdict, ledger.last_attempt[code].ratio)
+                if code in ledger.last_attempt
+                else ("not_fetched", math.nan)
             )
             logger.warning(
                 "[DATA] stage=decision_bars symbol=%s status=UNVERIFIED verdict=%s volume_ratio=%r",
@@ -265,17 +366,19 @@ async def fetch_decision_bars(
                 float(ratio),
             )
 
+    accepted = ledger.accepted
     by_vendor = ",".join(
         f"{vendor}:{sum(1 for a in accepted.values() if a.vendor == vendor)}" for vendor in config.vendor_chain
     )
     logger.info(
-        "[DATA] stage=decision_bars_gate date=%s requested=%d accepted=%d by_vendor=%s rejected=%d deadline_hit=%s",
+        "[DATA] stage=decision_bars_gate date=%s requested=%d accepted=%d by_vendor=%s rejected=%d deadline_hit=%s rounds=%d",
         day.strftime("%Y-%m-%d"),
         len(codes),
         len(accepted),
         by_vendor,
-        sum(1 for code in rejected if code not in accepted),
-        deadline_hit,
+        sum(1 for code in ledger.rejected if code not in accepted),
+        ledger.deadline_hit,
+        ledger.rounds,
     )
     if not frames:
         return _empty_frame()
