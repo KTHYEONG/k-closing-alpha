@@ -1407,6 +1407,42 @@ def test_walk_tick_tape_defaults_reproduce_single_request_failure() -> None:
     assert res["page_retries_used"] == 0
 
 
+def test_walk_tick_tape_retries_rc6_once_then_matches_clean_walk() -> None:
+    clean = _two_day_pages()
+    clean_client, _ = _scripted(clean)
+    clean_res, clean_delivered = _run_tape(clean_client)
+    client, _ = _scripted([*clean[:2], _transient_page(6), *clean[2:]])
+    res, delivered = _run_tape(client, page_retries=3, transient_return_codes=(6, 7))
+    assert delivered == clean_delivered
+    assert res["certificates"] == clean_res["certificates"]
+    assert res["termination_reason"] == clean_res["termination_reason"]
+    assert res["page_retries_used"] == 1
+
+
+def test_walk_tick_tape_rc6_beyond_budget_ends_vendor_failure() -> None:
+    first = _tick_page(
+        [_tape_row("20260905", "150002"), _tape_row("20260905", "150001"), _tape_row("20260904", "150001")],
+        "Y", _tape_key("20260904", 1),
+    )
+    client, calls = _scripted([first, _transient_page(6), _transient_page(6), _transient_page(6), _transient_page(6)])
+    res, delivered = _run_tape(client, page_retries=3, transient_return_codes=(6, 7))
+    assert len(calls) == 5
+    assert res["termination_reason"] == "vendor_failure"
+    assert res["vendor_return_code"] == 6
+    assert res["page_retries_used"] == 3
+    assert [day for day, _, _ in delivered] == ["2026-09-05"]
+    pending = [c for c in res["certificates"] if not c.complete]
+    assert [(c.day, c.basis) for c in pending] == [("2026-09-04", "walk_truncated")]
+
+
+def test_walk_tick_tape_rc6_not_retried_when_not_listed() -> None:
+    client, calls = _scripted([_transient_page(6)])
+    res, _ = _run_tape(client, page_retries=3, transient_return_codes=(7,))
+    assert len(calls) == 1
+    assert res["page_retries_used"] == 0
+    assert res["termination_reason"] == "vendor_failure"
+
+
 def test_walk_tick_tape_retry_budget_is_per_walk_not_per_page() -> None:
     first = _tick_page([_tape_row("20260905", "150001")], "Y", _tape_key("20260905", 3))
     second = _tick_page([_tape_row("20260905", "150002")], "Y", _tape_key("20260905", 2))

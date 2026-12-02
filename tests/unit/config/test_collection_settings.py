@@ -87,10 +87,10 @@ def test_extended_exhausted_audit_env_override(monkeypatch: pytest.MonkeyPatch) 
 
 
 def test_tick_vendor_retry_defaults() -> None:
-    """Transient Kiwoom body codes default to rc7 with three extra passes."""
+    """Transient Kiwoom body codes default to rc6 and rc7 with three extra passes."""
     profile = CollectionSettings(_env_file=None)
     assert profile.COLLECTION_TICK_VENDOR_RETRIES == 3
-    assert profile.COLLECTION_KIWOOM_TRANSIENT_RETURN_CODES == (7,)
+    assert profile.COLLECTION_KIWOOM_TRANSIENT_RETURN_CODES == (6, 7)
 
 
 def test_tick_vendor_retry_rejects_invalid_values() -> None:

@@ -32,6 +32,11 @@ def test_walk_incomplete_vendor_failure_is_never_uncertifiable() -> None:
     assert decide_tape_disposition(attempts=99, latest_reason=reason, min_attempts=3) is TapeDisposition.RETRYABLE
 
 
+def test_tape_disposition_keeps_transient_rc6_retryable() -> None:
+    reason = "walk_incomplete:vendor_failure:transient:rc6-3003:pages=71:received=63:remaining=na"
+    assert decide_tape_disposition(attempts=99, latest_reason=reason, min_attempts=3) is TapeDisposition.RETRYABLE
+
+
 def test_attempt_threshold() -> None:
     assert (
         decide_tape_disposition(attempts=2, latest_reason="day_not_on_tape", min_attempts=3)

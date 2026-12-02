@@ -1077,6 +1077,18 @@ def test_retry_settings_are_forwarded_to_the_walk(tmp_path) -> None:
     assert stub.seen["retry_backoff_seconds"] == 3.0
 
 
+def test_default_transient_codes_are_forwarded_to_the_walk(tmp_path) -> None:
+    store = CaptureStore(tmp_path / "capture")
+    stub = _StubTape([], [], [], termination="crossed_stop_day")
+    asyncio.run(
+        harvest_symbol_tape(
+            stub, object(), "005930", [_DAY], venue="KRX", sessions=_krx_sessions(),
+            store=store, run_id="tape-2020-01-04-034", profile=_profile(tmp_path), on_result=lambda _r: None,
+        )
+    )
+    assert stub.seen["transient_return_codes"] == (6, 7)
+
+
 class _RetriedPageTape:
     async def walk_tick_tape(self, session, code, **kwargs: Any) -> dict:
         now = datetime.now(_SEOUL)

@@ -3481,6 +3481,27 @@ def test_tick_empty_transport_error_is_not_recoverable(tmp_path) -> None:
         assert entry.reason == "vendor_failure"
 
 
+def test_classify_kiwoom_rc6_transient_with_default_codes() -> None:
+    from src.backfill.intraday import collector as collector_mod
+    from src.config.collection import CollectionSettings
+
+    payload = {
+        "transport_error": None,
+        "vendor_return_code": 6,
+        "msg1": "내부 호출시 오류가 발생하였습니다[3003](-995:fail to getConnection ax_fid)",
+    }
+    defaults = CollectionSettings(_env_file=None).COLLECTION_KIWOOM_TRANSIENT_RETURN_CODES
+    assert collector_mod._classify_kiwoom_vendor_failure(payload, defaults) == "vendor_failure:transient:rc6-3003"
+    assert collector_mod._classify_kiwoom_vendor_failure(payload, (7,)) == "vendor_failure:rc6-3003"
+
+
+def test_tick_rc6_is_retried_with_default_settings(tmp_path) -> None:
+    transient = _PayloadKiwoom([_kiwoom_tick_failure([], vendor_code=6)] * 4)
+    _, entry = _run_vendor_retry_ticks(tmp_path, transient, "run-body-rc6", vendor_retries=3)
+    assert len(transient.calls) == 4
+    assert entry.reason == "vendor_failure:transient:rc6"
+
+
 def test_tick_body_codes_keep_existing_retry_and_reason(tmp_path) -> None:
     transient = _PayloadKiwoom([_kiwoom_tick_failure([], vendor_code=7)] * 4)
     _, entry = _run_vendor_retry_ticks(tmp_path, transient, "run-body-transient", vendor_retries=3)

@@ -99,8 +99,8 @@ class CollectionSettings(EnvSettings):
         COLLECTION_TRANSPORT_BACKOFF_SECONDS: Delay before the first retry, doubled per retry, default 3.0.
         COLLECTION_TICK_VENDOR_RETRIES: Extra passes after a transient Kiwoom tick body or transport failure, default 3; 0 disables;
             also the per-walk page retry budget of the Kiwoom tape walk.
-        COLLECTION_KIWOOM_TRANSIENT_RETURN_CODES: Kiwoom body return codes treated as transient, default (7,);
-            empty disables the retry.
+        COLLECTION_KIWOOM_TRANSIENT_RETURN_CODES: Kiwoom body return codes treated as transient, default (6, 7)
+            (6 = [3003] -995 internal getConnection, 7 = [1631] server error); empty disables the retry.
         COLLECTION_TAPE_FLUSH_ROWS: Tape publisher row bound before a partition flush, default 2000000.
         COLLECTION_TAPE_MIN_FREE_GIB: Free-disk floor (GiB) below which tape jobs stop starting walks, default 25.
         COLLECTION_TAPE_LOOKBACK_DAYS: Daily sweep re-check window in days, default 25 (below KIWOOM_TAPE_DEPTH_DAYS).
@@ -199,7 +199,7 @@ class CollectionSettings(EnvSettings):
     COLLECTION_TRANSPORT_RETRIES: int = Field(default=2, ge=0)
     COLLECTION_TRANSPORT_BACKOFF_SECONDS: float = Field(default=3.0, ge=0, allow_inf_nan=False)
     COLLECTION_TICK_VENDOR_RETRIES: int = Field(default=3, ge=0)
-    COLLECTION_KIWOOM_TRANSIENT_RETURN_CODES: Annotated[tuple[int, ...], NoDecode] = Field(default=(7,))
+    COLLECTION_KIWOOM_TRANSIENT_RETURN_CODES: Annotated[tuple[int, ...], NoDecode] = Field(default=(6, 7))
     COLLECTION_TOSS_BACKFILL_CONCURRENCY: int = Field(default=8, gt=0)
     COLLECTION_TOSS_BASIS_VOLUME_RATIO_MIN: float = Field(default=0.90, gt=0, lt=1, allow_inf_nan=False)
     COLLECTION_TOSS_BASIS_VOLUME_TOLERANCE: float = Field(default=1e-9, ge=0, allow_inf_nan=False)
