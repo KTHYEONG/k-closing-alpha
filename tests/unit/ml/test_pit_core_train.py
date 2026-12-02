@@ -355,3 +355,23 @@ def test_extend_skips_range_without_usable_days(tmp_path, monkeypatch) -> None:
     assert core.extend_pit_store(tmp_path, through=pd.Timestamp("2026-11-06")) == []
     assert sorted(core.read_pit_store(tmp_path)["date"].unique()) == [pd.Timestamp("2026-11-05")]
     assert not any((tmp_path / "_build").iterdir())
+
+
+def test_train_core_bundle_stamps_path_nan_share() -> None:
+    from src.ml.pit_core_features import PIT_CORE_PATH_FEATURES
+    from src.ml.topk_contract import PIT_CORE_PATH_NAN_SHARE_KEY
+
+    ph, market_dates, d_to_idx = _synth_ph()
+    store = _store_slice(ph, slice(-25, None))
+    frame = _build(ph, market_dates, d_to_idx, store)
+    eod_rows = frame["tier"] == "eod"
+    assert eod_rows.any()
+    assert frame.loc[eod_rows, list(PIT_CORE_PATH_FEATURES)].isna().all().all()
+
+    bundle = core.train_core_bundle(frame, model_params=_TINY_PARAMS, seeds=(1,), min_train_rows=50)
+
+    fit = frame[frame["exit_date"].notna() & np.isfinite(frame["train_label"].astype(float))]
+    expected = fit[list(PIT_CORE_PATH_FEATURES)].isna().all(axis=1).mean()
+    assert 0.0 < expected < 1.0
+    assert bundle[PIT_CORE_PATH_NAN_SHARE_KEY] == expected
+    assert bundle["feature_cols"] == PIT_CORE_FEATURE_COLS

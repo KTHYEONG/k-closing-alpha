@@ -13,6 +13,7 @@ from __future__ import annotations
 import dataclasses
 import enum
 import logging
+import numbers
 import os
 from collections.abc import Mapping, Sequence
 from typing import Any
@@ -21,10 +22,12 @@ import numpy as np
 import pandas as pd
 
 from src.ml.pit_core_features import (
+    DEFAULT_PATH_MASKING_SPEC,
     INDEX_FEATURE_COLS,
     LAG1_SUFFIX,
     PIT_CORE_HISTORY_FEATURES,
     PIT_CORE_PATH_FEATURES,
+    PathMaskingSpec,
 )
 from src.strategy.contract import MIN_TOP_K, PRODUCTION_STRATEGY, UniverseSpec
 
@@ -178,6 +181,26 @@ SERVING_FEATURE_COLS: list[str] = [
 # table and its version above stay frozen so the live bundle keeps serving.
 PIT_CORE_FEATURE_CONTRACT_VERSION: str = "1"
 PIT_CORE_CONTRACT_VERSION_KEY: str = "pit_core_feature_contract_version"
+PIT_CORE_PATH_NAN_SHARE_KEY: str = "pit_core_path_nan_train_share"
+
+
+def path_masking_allowed(bundle: Mapping[str, Any], *, spec: PathMaskingSpec = DEFAULT_PATH_MASKING_SPEC) -> bool:
+    """Return True when the bundle's training NaN share proves path features may be masked at scoring.
+
+    Args:
+        bundle: Loaded or freshly trained bundle; only its metadata is read.
+        spec: Maskable columns and the minimum fit-time NaN-path share.
+
+    Returns:
+        True only for a bundle carrying every maskable column whose stamped share is finite and at least
+        spec.min_nan_train_share; False otherwise, including absent, non-numeric or non-finite stamps.
+    """
+    share = bundle.get(PIT_CORE_PATH_NAN_SHARE_KEY)
+    if not isinstance(share, numbers.Real) or isinstance(share, bool):
+        return False
+    if not 0.0 <= float(share) <= 1.0 or float(share) < spec.min_nan_train_share:
+        return False
+    return set(spec.maskable_columns) <= set(bundle.get("feature_cols", ()))
 
 
 def build_topk_feature_manifest(feature_cols: Sequence[str]) -> pd.DataFrame:

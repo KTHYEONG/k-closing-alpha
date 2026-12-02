@@ -2220,7 +2220,14 @@ def test_degraded_when_acceptance_below_threshold(monkeypatch) -> None:
     args, kwargs = recorder.call_args
     assert args == ("DEGRADED",)
     assert kwargs["reason"] == "decision_bars_acceptance:60of64"
-    assert kwargs["metrics"] == {"n_picks": 3, "accepted": 60, "requested": 64, "excluded_admitted": 0}
+    assert kwargs["metrics"] == {
+        "n_picks": 3,
+        "accepted": 60,
+        "requested": 64,
+        "excluded_admitted": 0,
+        "masked_admitted": 0,
+        "masked_picks": 0,
+    }
 
 def test_degraded_when_picks_short_with_exclusions(monkeypatch) -> None:
     from src.daily.predict import DecisionBarsGateStats
@@ -2338,3 +2345,248 @@ def test_config_rejects_bad_acceptance_threshold(bad) -> None:
 
     with pytest.raises(ValueError, match="acceptance_alert_min"):
         DecisionBarsConfig(acceptance_alert_min=bad)
+
+
+def _masked_bundle(predict_mod, monkeypatch, share: float = 0.62, now_hhmmss: str = "152200") -> dict:
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+
+    from src.ml.topk_contract import PIT_CORE_PATH_NAN_SHARE_KEY
+
+    fixed = datetime.strptime(f"2026-12-02 {now_hhmmss}", "%Y-%m-%d %H%M%S").replace(tzinfo=ZoneInfo("Asia/Seoul"))
+    monkeypatch.setattr(predict_mod, "_kst_now", lambda: fixed)
+    bundle = predict_mod.load_model_bundle(import_dir=None)
+    bundle[PIT_CORE_PATH_NAN_SHARE_KEY] = share
+    return bundle
+
+
+def test_sleeve_masks_rejected_name_instead_of_excluding(monkeypatch) -> None:
+    import src.ml.topk_contract as contract
+    from src.ml.pit_core_features import PIT_CORE_PATH_FEATURES
+
+    predict_mod, wide, decision = _core_sleeve_patches(monkeypatch, fetch=lambda s, _d, _r: _pool_bars(s))
+    extended = _six_admitted_wide(monkeypatch, wide)
+    monkeypatch.setattr(predict_mod, "load_daily_snapshot", lambda _d, **_kw: extended)
+    _masked_bundle(predict_mod, monkeypatch)
+    unverified = str(extended.loc[extended["admitted"], "종목코드"].iloc[0])
+    seen = {}
+    real_select = contract.select_topk_equal_weight
+
+    def _spy_select(features_df, bundle, *, top_k):
+        seen["features"] = features_df.copy()
+        return real_select(features_df, bundle, top_k=top_k)
+
+    monkeypatch.setattr(contract, "select_topk_equal_weight", _spy_select)
+    monkeypatch.setattr(
+        predict_mod,
+        "fetch_pool_decision_bars",
+        lambda symbols, _d, _ref: _pool_bars(list(symbols), unverified=(unverified,)),
+    )
+
+    out = predict_mod.run_topk_ranker_sleeve(decision)
+
+    assert len(out) == 3
+    feats = seen["features"]
+    row = feats.loc[feats["symbol"] == unverified].iloc[0]
+    assert bool(row["admitted"]) and bool(row["path_masked"])
+    assert row[list(PIT_CORE_PATH_FEATURES)].isna().all()
+    others = feats.loc[feats["symbol"] != unverified]
+    assert others["admitted"].all()
+    assert not others["path_masked"].any()
+    assert np.isfinite(others[list(PIT_CORE_PATH_FEATURES)].to_numpy(dtype=float)).all()
+
+
+def test_sleeve_masks_whole_path_vector_when_accepted_name_has_partial_path(monkeypatch) -> None:
+    import src.ml.topk_contract as contract
+    import src.serving.realtime.features as serving_features
+    from src.ml.pit_core_features import PIT_CORE_PATH_FEATURES
+
+    predict_mod, wide, decision = _core_sleeve_patches(monkeypatch, fetch=lambda s, _d, _r: _pool_bars(s))
+    extended = _six_admitted_wide(monkeypatch, wide)
+    monkeypatch.setattr(predict_mod, "load_daily_snapshot", lambda _d, **_kw: extended)
+    _masked_bundle(predict_mod, monkeypatch)
+    partial = str(extended.loc[extended["admitted"], "종목코드"].iloc[0])
+    real_path = serving_features.path_features
+
+    def _partial_path(bars):
+        out = real_path(bars)
+        out.loc[out["symbol"] == partial, "x_rv_late"] = np.nan
+        return out
+
+    monkeypatch.setattr(serving_features, "path_features", _partial_path)
+    seen = {}
+    real_select = contract.select_topk_equal_weight
+
+    def _spy_select(features_df, bundle, *, top_k):
+        seen["features"] = features_df.copy()
+        return real_select(features_df, bundle, top_k=top_k)
+
+    monkeypatch.setattr(contract, "select_topk_equal_weight", _spy_select)
+
+    predict_mod.run_topk_ranker_sleeve(decision)
+
+    feats = seen["features"]
+    row = feats.loc[feats["symbol"] == partial].iloc[0]
+    assert bool(row["path_masked"]) and bool(row["admitted"])
+    assert row[list(PIT_CORE_PATH_FEATURES)].isna().all()
+
+
+def test_sleeve_masked_row_reaches_model_with_nan_path(monkeypatch) -> None:
+    from src.ml.pit_core_features import PIT_CORE_PATH_FEATURES
+
+    predict_mod, wide, decision = _core_sleeve_patches(monkeypatch, fetch=lambda s, _d, _r: _pool_bars(s))
+    extended = _six_admitted_wide(monkeypatch, wide)
+    monkeypatch.setattr(predict_mod, "load_daily_snapshot", lambda _d, **_kw: extended)
+    bundle = _masked_bundle(predict_mod, monkeypatch)
+    unverified = str(extended.loc[extended["admitted"], "종목코드"].iloc[0])
+    model = bundle["return_model"]
+    seen: list[pd.DataFrame] = []
+
+    class _Spy:
+        def predict(self, features):
+            seen.append(features.copy())
+            return model.predict(features)
+
+    bundle["return_model"] = _Spy()
+    monkeypatch.setattr(
+        predict_mod,
+        "fetch_pool_decision_bars",
+        lambda symbols, _d, _ref: _pool_bars(list(symbols), unverified=(unverified,)),
+    )
+    codes = extended["종목코드"].astype(str).tolist()
+
+    predict_mod.run_topk_ranker_sleeve(decision)
+
+    scored = seen[0]
+    nan_rows = scored[list(PIT_CORE_PATH_FEATURES)].isna().all(axis=1)
+    assert int(nan_rows.sum()) == 1
+    assert codes.index(unverified) == int(scored.index[nan_rows][0])
+
+
+def test_kst_now_is_aware_seoul_time() -> None:
+    import src.daily.predict as predict_mod
+
+    now = predict_mod._kst_now()
+
+    assert now.utcoffset().total_seconds() == 9 * 3600
+
+
+def test_sleeve_late_rerun_does_not_mask_after_order_entry_deadline(monkeypatch) -> None:
+    predict_mod, wide, decision = _core_sleeve_patches(
+        monkeypatch,
+        fetch=lambda symbols, _d, _ref: _pool_bars(list(symbols), unverified=tuple(symbols)),
+    )
+    extended = _six_admitted_wide(monkeypatch, wide)
+    monkeypatch.setattr(predict_mod, "load_daily_snapshot", lambda _d, **_kw: extended)
+    _masked_bundle(predict_mod, monkeypatch, now_hhmmss="152801")
+    failures: list[Exception] = []
+
+    out = predict_mod.run_topk_ranker_sleeve(decision, on_failure=failures.append)
+
+    assert out.empty
+    assert len(failures) == 1
+
+
+def test_sleeve_masking_tolerates_missing_admitted_flag(monkeypatch) -> None:
+    predict_mod, wide, decision = _core_sleeve_patches(monkeypatch, fetch=lambda s, _d, _r: _pool_bars(s))
+    extended = _six_admitted_wide(monkeypatch, wide).astype({"admitted": "object"})
+    extended.loc[extended.index[-1], "admitted"] = pd.NA
+    monkeypatch.setattr(predict_mod, "load_daily_snapshot", lambda _d, **_kw: extended)
+    _masked_bundle(predict_mod, monkeypatch)
+    failures: list[Exception] = []
+
+    out = predict_mod.run_topk_ranker_sleeve(decision, on_failure=failures.append)
+
+    assert failures == []
+    assert len(out) == 3
+
+
+def test_sleeve_whole_pool_bar_failure_still_decides_when_masking_allowed(monkeypatch) -> None:
+    predict_mod, wide, decision = _core_sleeve_patches(
+        monkeypatch,
+        fetch=lambda symbols, _d, _ref: _pool_bars(list(symbols), unverified=tuple(symbols)),
+    )
+    extended = _six_admitted_wide(monkeypatch, wide)
+    monkeypatch.setattr(predict_mod, "load_daily_snapshot", lambda _d, **_kw: extended)
+    _masked_bundle(predict_mod, monkeypatch)
+    failures: list[Exception] = []
+    stats: list = []
+
+    out = predict_mod.run_topk_ranker_sleeve(decision, on_failure=failures.append, on_gate_stats=stats.append)
+
+    assert failures == []
+    assert len(out) == 3
+    assert out["path_masked"].all()
+    assert len(stats) == 1
+    assert stats[0].masked_picks == 3
+    assert stats[0].accepted == 0
+
+
+def test_sleeve_without_key_keeps_exclusion_and_coverage_raise(monkeypatch) -> None:
+    from src.ml.topk_contract import PIT_CORE_PATH_NAN_SHARE_KEY
+
+    predict_mod, wide, decision = _core_sleeve_patches(monkeypatch, fetch=lambda s, _d, _r: _pool_bars(s))
+    extended = _six_admitted_wide(monkeypatch, wide)
+    monkeypatch.setattr(predict_mod, "load_daily_snapshot", lambda _d, **_kw: extended)
+    bundle = predict_mod.load_model_bundle(import_dir=None)
+    assert PIT_CORE_PATH_NAN_SHARE_KEY not in bundle
+    unverified = str(extended.loc[extended["admitted"], "종목코드"].iloc[0])
+    stats: list = []
+    monkeypatch.setattr(
+        predict_mod,
+        "fetch_pool_decision_bars",
+        lambda symbols, _d, _ref: _pool_bars(list(symbols), unverified=(unverified,)),
+    )
+
+    out = predict_mod.run_topk_ranker_sleeve(decision, on_gate_stats=stats.append)
+
+    assert len(out) == 3
+    assert unverified not in set(out["symbol"])
+    assert not out["path_masked"].any()
+    assert stats[0].excluded_admitted == 1
+    assert stats[0].masked_picks == 0
+
+    failures: list[Exception] = []
+    monkeypatch.setattr(
+        predict_mod,
+        "fetch_pool_decision_bars",
+        lambda symbols, _d, _ref: _pool_bars(list(symbols), unverified=tuple(symbols)),
+    )
+    empty = predict_mod.run_topk_ranker_sleeve(decision, on_failure=failures.append)
+
+    assert empty.empty
+    assert len(failures) == 1
+    assert isinstance(failures[0], ValueError)
+
+
+def test_degraded_reason_reports_masked_picks() -> None:
+    from src.daily.predict import DecisionBarsGateStats, degraded_reason
+
+    masked = DecisionBarsGateStats(requested=64, accepted=64, excluded_admitted=0, top_k=3, masked_picks=1)
+    assert degraded_reason(masked, 3) == "picks_path_masked:1of3"
+    clean = DecisionBarsGateStats(requested=64, accepted=64, excluded_admitted=0, top_k=3, masked_picks=0)
+    assert degraded_reason(clean, 3) is None
+
+
+def test_masked_decision_records_degraded_outcome(monkeypatch) -> None:
+    from src.daily.predict import DecisionBarsGateStats
+
+    persist_topk, _ = _gate_sleeve(
+        monkeypatch,
+        _gate_picks(3),
+        stats=[
+            DecisionBarsGateStats(
+                requested=6, accepted=0, excluded_admitted=0, top_k=3, masked_admitted=6, masked_picks=3
+            )
+        ],
+    )
+    recorder = Mock()
+
+    _run_gate_decision(recorder)
+
+    persist_topk.assert_called_once()
+    args, kwargs = recorder.call_args
+    assert args == ("DEGRADED",)
+    assert kwargs["reason"] == "decision_bars_acceptance:0of6;picks_path_masked:3of3"
+    assert kwargs["metrics"]["masked_picks"] == 3
+    assert kwargs["metrics"]["masked_admitted"] == 6

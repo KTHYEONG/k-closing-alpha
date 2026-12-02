@@ -124,14 +124,35 @@ def test_core_history_ignores_same_and_later_rows() -> None:
         )
 
 
-@pytest.mark.parametrize("bad", [0.0, -0.1, 1.5])
+@pytest.mark.parametrize("bad", [-0.1, 1.5])
 def test_serving_config_rejects_bad_coverage(bad: float) -> None:
     with pytest.raises(ValueError, match="min_path_coverage"):
         core.PitCoreServingConfig(min_path_coverage=bad)
 
 
-def test_serving_config_accepts_full_coverage() -> None:
-    assert core.PitCoreServingConfig(min_path_coverage=1.0).min_path_coverage == 1.0
+@pytest.mark.parametrize("good", [0.0, 1.0])
+def test_serving_config_accepts_zero_and_full_coverage(good: float) -> None:
+    assert core.PitCoreServingConfig(min_path_coverage=good).min_path_coverage == good
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {"maskable_columns": ()},
+        {"maskable_columns": ("x_r30", "h_amihud20")},
+        {"min_nan_train_share": 0.0},
+        {"min_nan_train_share": float("nan")},
+        {"min_nan_train_share": 1.5},
+    ],
+)
+def test_path_masking_spec_rejects_bad_values(kwargs: dict) -> None:
+    with pytest.raises(ValueError, match=r"maskable_columns|min_nan_train_share"):
+        core.PathMaskingSpec(**kwargs)
+
+
+def test_path_masking_spec_accepts_default_and_full_share() -> None:
+    assert core.DEFAULT_PATH_MASKING_SPEC.maskable_columns == core.PIT_CORE_PATH_FEATURES
+    assert core.PathMaskingSpec(min_nan_train_share=1.0).min_nan_train_share == 1.0
 
 
 def test_latest_index_lag_rejects_missing_index_column() -> None:

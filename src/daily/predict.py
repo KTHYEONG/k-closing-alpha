@@ -14,6 +14,7 @@ import pandas as pd
 
 from src import settings
 from src.config.base import RANK_POOL_PARQUET_NAME, TOPK_DECISIONS_PARQUET_NAME
+from src.config.market_session import ORDER_ENTRY_DECISION_WAIT_DEADLINE_HHMMSS
 from src.daily.decision_bars import DEFAULT_DECISION_BARS_CONFIG, DecisionBarsConfig
 from src.data.capture_store import resolve_capture_root as _capture_root
 from src.data.io_utils import (
@@ -24,6 +25,7 @@ from src.data.io_utils import (
 )
 from src.data.session_calendar import SessionDay, SessionKind, resolve_session_day, trading_session_gate
 from src.data.trading_calendar import DAY_HOLIDAY, DAY_WEEKEND, classify_day
+from src.ml.pit_core_features import PitCoreServingConfig
 from src.tools.run_outcome import (
     RUN_OUTCOME_DEGRADED,
     RUN_OUTCOME_NO_DECISION,
@@ -38,6 +40,12 @@ logger = logging.getLogger(__name__)
 from src.ml.retrain_registry import resolve_code_commit_env
 from src.serving.realtime.artifacts import load_model_bundle
 from src.utils.display import print_table
+
+MASKED_SERVING_CONFIG = PitCoreServingConfig(min_path_coverage=0.0)
+
+
+def _kst_now() -> datetime:
+    return datetime.now(ZoneInfo("Asia/Seoul"))
 
 
 def load_daily_snapshot(decision_date: pd.Timestamp, *, available_by: datetime | None = None) -> pd.DataFrame:
@@ -309,6 +317,8 @@ class DecisionBarsGateStats:
     accepted: int
     excluded_admitted: int
     top_k: int
+    masked_admitted: int = 0
+    masked_picks: int = 0
 
 
 def degraded_reason(
@@ -320,6 +330,8 @@ def degraded_reason(
         reasons.append(f"decision_bars_acceptance:{stats.accepted}of{stats.requested}")
     if stats.excluded_admitted > 0 and n_picks < stats.top_k:
         reasons.append(f"picks_short:{n_picks}of{stats.top_k}_excluded:{stats.excluded_admitted}")
+    if stats.masked_picks > 0:
+        reasons.append(f"picks_path_masked:{stats.masked_picks}of{stats.top_k}")
     return ";".join(reasons) or None
 
 
@@ -352,6 +364,7 @@ def run_topk_ranker_sleeve(
         from src.ml.topk_contract import (
             PIT_CORE_EXTRA_FEATURE_COLS,
             TOPK_RANKER_BUNDLE_DIR,
+            path_masking_allowed,
             score_topk_candidates,
             select_topk_equal_weight,
         )
@@ -387,35 +400,57 @@ def run_topk_ranker_sleeve(
                 except OSError as exc:
                     logger.warning("[DATA] stage=decision_bars status=PERSIST_FAILED reason=%s", type(exc).__name__)
             accepted_bars = bars[bars["accepted"]]
-            features_df = attach_pit_core_features(features_df, bars=accepted_bars, history=core_history)
+            # A rerun after the order-entry wait deadline must keep failing closed instead of minting a new masked decision.
+            masking = path_masking_allowed(bundle) and _kst_now().strftime("%H%M%S") <= ORDER_ENTRY_DECISION_WAIT_DEADLINE_HHMMSS
+            if masking:
+                features_df = attach_pit_core_features(
+                    features_df, bars=accepted_bars, history=core_history, config=MASKED_SERVING_CONFIG
+                )
+            else:
+                features_df = attach_pit_core_features(features_df, bars=accepted_bars, history=core_history)
         features_df["admitted"] = wide["admitted"].to_numpy()
-        gate_counts: tuple[int, int, int] | None = None
+        gate_counts: tuple[int, int, int, int] | None = None
         if pit_core_branch:
             admitted_before = features_df["admitted"].fillna(False).astype(bool).to_numpy()
             verified_vendor = dict(zip(accepted_bars["symbol"], accepted_bars["vendor"]))
             features_df["decision_bar_vendor"] = features_df["symbol"].map(verified_vendor).fillna("")
             features_df["decision_bar_accepted"] = features_df["symbol"].isin(verified_vendor)
             path_finite = np.isfinite(features_df[list(PIT_CORE_PATH_FEATURES)].to_numpy(dtype=float)).all(axis=1)
-            features_df["admitted"] = features_df["admitted"] & features_df["decision_bar_accepted"] & path_finite
-            admitted_after = features_df["admitted"].astype(bool).to_numpy()
-            gate_counts = (
-                len(codes),
-                int(accepted_bars["symbol"].nunique()),
-                int((admitted_before & ~admitted_after).sum()),
-            )
+            if masking:
+                unverified = ~(features_df["decision_bar_accepted"].to_numpy(dtype=bool) & path_finite)
+                masked = admitted_before & unverified
+                features_df.loc[masked, list(PIT_CORE_PATH_FEATURES)] = np.nan
+                features_df["admitted"] = admitted_before
+                features_df["path_masked"] = masked
+                gate_counts = (len(codes), int(accepted_bars["symbol"].nunique()), 0, int(masked.sum()))
+                logger.info(
+                    "[DATA] stage=decision_bars_masking masked=%d requested=%d", int(masked.sum()), len(codes)
+                )
+            else:
+                features_df["admitted"] = features_df["admitted"] & features_df["decision_bar_accepted"] & path_finite
+                admitted_after = features_df["admitted"].astype(bool).to_numpy()
+                features_df["path_masked"] = False
+                gate_counts = (
+                    len(codes),
+                    int(accepted_bars["symbol"].nunique()),
+                    int((admitted_before & ~admitted_after).sum()),
+                    0,
+                )
         if "top_k" not in bundle:
             raise ValueError("bundle is missing the certified top_k")
+        picks = select_topk_equal_weight(features_df, bundle, top_k=int(bundle["top_k"]))
         if on_gate_stats is not None and gate_counts is not None:
-            requested, accepted, excluded_admitted = gate_counts
+            requested, accepted, excluded_admitted, masked_admitted = gate_counts
             on_gate_stats(
                 DecisionBarsGateStats(
                     requested=requested,
                     accepted=accepted,
                     excluded_admitted=excluded_admitted,
                     top_k=int(bundle["top_k"]),
+                    masked_admitted=masked_admitted,
+                    masked_picks=int(picks["path_masked"].sum()),
                 )
             )
-        picks = select_topk_equal_weight(features_df, bundle, top_k=int(bundle["top_k"]))
         name_map = dict(
             wide[["종목코드", "종목명"]].itertuples(index=False, name=None)
         )
@@ -547,6 +582,8 @@ def _record_sleeve_outcome(
             "accepted": gate.accepted,
             "requested": gate.requested,
             "excluded_admitted": gate.excluded_admitted,
+            "masked_admitted": gate.masked_admitted,
+            "masked_picks": gate.masked_picks,
         },
     )
 

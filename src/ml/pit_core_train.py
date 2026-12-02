@@ -19,6 +19,7 @@ from src.data.io_utils import atomic_write_parquet
 from src.ml.bundle import build_inline_bundle
 from src.ml.pit_core_features import (
     INTRADAY_FEATURES,
+    PIT_CORE_PATH_FEATURES,
     attach_lagged_index,
     core_history_features,
     index_table_from_price_history,
@@ -35,6 +36,7 @@ from src.ml.topk_contract import (
     PIT_CORE_CONTRACT_VERSION_KEY,
     PIT_CORE_FEATURE_COLS,
     PIT_CORE_FEATURE_CONTRACT_VERSION,
+    PIT_CORE_PATH_NAN_SHARE_KEY,
     RANKER_FEATURE_COLS,
     TOPK_FEATURE_CONTRACT_VERSION,
     build_topk_feature_manifest,
@@ -298,6 +300,7 @@ def train_core_bundle(
     bundle["seeds"] = list(seeds)
     bundle[FEATURE_CONTRACT_VERSION_KEY] = TOPK_FEATURE_CONTRACT_VERSION
     bundle[PIT_CORE_CONTRACT_VERSION_KEY] = PIT_CORE_FEATURE_CONTRACT_VERSION
+    bundle[PIT_CORE_PATH_NAN_SHARE_KEY] = float(fit[list(PIT_CORE_PATH_FEATURES)].isna().all(axis=1).mean())
     bundle["model_recipe"] = MODEL_RECIPE
     bundle["pit_store_last_date"] = str(pd.Timestamp(store_rows.max()).date())
     bundle["feature_manifest"] = build_topk_feature_manifest(bundle["feature_cols"])

@@ -515,3 +515,29 @@ def test_pit_core_bundle_requires_core_contract_version() -> None:
     bundle[contract.PIT_CORE_CONTRACT_VERSION_KEY] = contract.PIT_CORE_FEATURE_CONTRACT_VERSION
     assert contract.feature_contract_issue(bundle) is None
     assert contract.feature_contract_issue({"feature_cols": list(contract.RANKER_FEATURE_COLS)}) is None
+
+
+@pytest.mark.parametrize(
+    ("share", "expected"),
+    [(0.62, True), (0.1, False), (1.2, False), (-0.1, False), (float("nan"), False), ("x", False), (None, False), (True, False)],
+)
+def test_path_masking_allowed_requires_key_and_share(share, expected) -> None:
+    from src.ml.topk_contract import PIT_CORE_FEATURE_COLS, PIT_CORE_PATH_NAN_SHARE_KEY, path_masking_allowed
+
+    bundle = {"feature_cols": list(PIT_CORE_FEATURE_COLS), PIT_CORE_PATH_NAN_SHARE_KEY: share}
+    assert path_masking_allowed(bundle) is expected
+
+
+def test_path_masking_allowed_accepts_array_feature_cols() -> None:
+    from src.ml.topk_contract import PIT_CORE_FEATURE_COLS, PIT_CORE_PATH_NAN_SHARE_KEY, path_masking_allowed
+
+    bundle = {"feature_cols": np.asarray(PIT_CORE_FEATURE_COLS), PIT_CORE_PATH_NAN_SHARE_KEY: 0.62}
+    assert path_masking_allowed(bundle) is True
+
+
+def test_path_masking_allowed_false_without_key_or_path_column() -> None:
+    from src.ml.topk_contract import PIT_CORE_FEATURE_COLS, PIT_CORE_PATH_NAN_SHARE_KEY, path_masking_allowed
+
+    assert path_masking_allowed({"feature_cols": list(PIT_CORE_FEATURE_COLS)}) is False
+    missing_path = [c for c in PIT_CORE_FEATURE_COLS if c != "x_r30"]
+    assert path_masking_allowed({"feature_cols": missing_path, PIT_CORE_PATH_NAN_SHARE_KEY: 0.62}) is False

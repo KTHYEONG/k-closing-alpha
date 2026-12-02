@@ -105,7 +105,7 @@ def path_features(bars: pd.DataFrame) -> pd.DataFrame:
                 "x_zero_vol": float((v <= 0).mean()),
             }
         )
-    return pd.DataFrame(rows, columns=["symbol", *INTRADAY_FEATURES])
+    return pd.DataFrame(rows, columns=["symbol", *INTRADAY_FEATURES]).astype(dict.fromkeys(INTRADAY_FEATURES, np.float64))
 
 
 def attach_lagged_index(frame: pd.DataFrame, index_by_date: pd.DataFrame) -> pd.DataFrame:
@@ -154,8 +154,27 @@ class PitCoreServingConfig:
     min_path_coverage: float = 0.8
 
     def __post_init__(self) -> None:
-        if not 0 < self.min_path_coverage <= 1:
-            raise ValueError(f"min_path_coverage must be in (0, 1], got {self.min_path_coverage!r}")
+        if not 0 <= self.min_path_coverage <= 1:
+            raise ValueError(f"min_path_coverage must be in [0, 1], got {self.min_path_coverage!r}")
+
+
+@dataclass(frozen=True)
+class PathMaskingSpec:
+    """Degraded-scoring contract: which path features may be NaN-masked and the train NaN share that proves it."""
+
+    maskable_columns: tuple[str, ...] = PIT_CORE_PATH_FEATURES
+    min_nan_train_share: float = 0.2
+
+    def __post_init__(self) -> None:
+        if not self.maskable_columns or not set(self.maskable_columns) <= set(PIT_CORE_PATH_FEATURES):
+            raise ValueError(
+                f"maskable_columns must be a non-empty subset of {PIT_CORE_PATH_FEATURES}, got {self.maskable_columns!r}"
+            )
+        if not (np.isfinite(self.min_nan_train_share) and 0 < self.min_nan_train_share <= 1):
+            raise ValueError(f"min_nan_train_share must be in (0, 1], got {self.min_nan_train_share!r}")
+
+
+DEFAULT_PATH_MASKING_SPEC = PathMaskingSpec()
 
 
 def _history_rolls(history: pd.DataFrame) -> pd.DataFrame:
