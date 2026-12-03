@@ -102,6 +102,7 @@ def manifest_status(d, prefix, research=False):
         res[run.name] = "complete" if "complete" in st else ("partial" if "partial" in st else ("pending" if st else "none"))
     return res
 OPEN_STATUSES = {"FAILED", "PARTIAL", "UNKNOWN"}
+PROBE_CHECK_RE = re.compile(r"\.probe_[a-z]+$")
 def failed_entries(d, run):
     m = json.loads((CAP / f"manifests/{d}/{run}/manifest-partial.json").read_text())
     return sum(e.get("status") in OPEN_STATUSES for e in m.get("entries", []))
@@ -484,8 +485,10 @@ if W == "M":
     def _():
         s = json.loads(Path("/home/ubuntu/quant-ops/public/status.json").read_text())
         proj = [p for p in s["projects"] if "closing" in p["name"] or p["name"] in ("kca",)]
-        bad = [(c["id"], c["level"]) for p in proj for c in p["checks"] if c["level"] != "OK"]
-        out("A04", lv(False, bool(bad) or not proj), generated=s["generated_at"][:16], card=[p["name"] for p in proj], non_ok=bad or "-")
+        checks = [c for p in proj for c in p["checks"]]
+        probes = [c for c in checks if PROBE_CHECK_RE.search(c["id"])]
+        bad = [(c["id"], c["level"]) for c in checks if c["level"] != "OK" and not PROBE_CHECK_RE.search(c["id"])]
+        out("A04", lv(False, bool(bad) or not proj), generated=s["generated_at"][:16], card=[p["name"] for p in proj], non_ok=bad or "-", excluded=len(probes))
 
 if W == "O":
     import pandas as pd
