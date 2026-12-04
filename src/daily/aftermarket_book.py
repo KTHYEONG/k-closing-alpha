@@ -47,7 +47,7 @@ from src.data.capture_store import resolve_capture_root as _capture_root
 from src.data.orderbook_store import append_orderbook_snapshots, build_orderbook_rows
 from src.data.research_roster import research_extras, research_manifest, split_research_entries
 from src.data.session_calendar import SessionKind, resolve_session_day
-from src.data.trading_calendar import is_kis_trading_day
+from src.data.trading_calendar import is_kis_trading_day, trading_day_or_calendar
 from src.execution.paper_broker import HeldRoster, load_held_roster
 from src.tools.alerts import redact_for_egress
 from src.tools.run_outcome import RUN_OUTCOME_SKIPPED, record_run_outcome
@@ -424,6 +424,23 @@ async def run_book_capture(
             trace,
         )
 
+    def _deadline_entry(
+        symbol: str, venue: str, scheduled_at: datetime, first: datetime | None, last: datetime | None
+    ) -> CoverageEntry:
+        return CoverageEntry(
+            symbol=symbol,
+            dataset=CaptureDataset.ORDERBOOK,
+            venue=venue,
+            session=plan.venue_session[venue],
+            scheduled_at=scheduled_at,
+            status=CaptureStatus.PARTIAL,
+            rows=0,
+            first_event_time=first,
+            last_event_time=last,
+            reason="deadline",
+            raw_refs=(),
+        )
+
     async def _send(
         broker_session: Any,
         client: Any,
@@ -452,25 +469,22 @@ async def run_book_capture(
                 raw_refs=(ref,),
             ), []
         if started >= deadline:
-            return CoverageEntry(
-                symbol=symbol,
-                dataset=CaptureDataset.ORDERBOOK,
-                venue=venue,
-                session=plan.venue_session[venue],
-                scheduled_at=scheduled_at,
-                status=CaptureStatus.PARTIAL,
-                rows=0,
-                first_event_time=None,
-                last_event_time=None,
-                reason="deadline",
-                raw_refs=(),
-            ), []
+            return _deadline_entry(symbol, venue, scheduled_at, None, None), []
         reason = plan.dense_reason if round_kind == "dense" else plan.sparse_reason
         async with sem:
+            # A request queued behind the semaphore may reach its turn after the round deadline.
+            admitted = now_clock()
+            if admitted >= deadline:
+                return _deadline_entry(symbol, venue, scheduled_at, None, None), []
+            remaining_s = (deadline - admitted).total_seconds()
             try:
-                payload = await client.get_orderbook_snapshot(
-                    broker_session, symbol, market_div_code=_VENUE_DIV_CODE[venue]
+                payload = await asyncio.wait_for(
+                    client.get_orderbook_snapshot(broker_session, symbol, market_div_code=_VENUE_DIV_CODE[venue]),
+                    timeout=remaining_s,
                 )
+            except TimeoutError:
+                _note_request_failure(client, symbol, venue, "deadline_timeout")
+                return _deadline_entry(symbol, venue, scheduled_at, started, now_clock()), []
             except Exception as exc:
                 _note_request_failure(client, symbol, venue, type(exc).__name__, exc=exc, msg_cd=kis_msg_cd(exc))
                 received = now_clock()
@@ -785,7 +799,12 @@ async def _run_async(snapshot_date: str, profile: CollectionSettings) -> tuple[C
     store = CaptureStore(_capture_root(profile))
     async with clients[0].create_session() as broker_session:
         clients, degraded_slots = await prewarm_healthy_clients(clients, creds, broker_session)
-        if not await is_kis_trading_day(clients[0], broker_session, snapshot_date):
+        if not await trading_day_or_calendar(
+            is_kis_trading_day(clients[0], broker_session, snapshot_date),
+            session_day.kind,
+            stage="aftermarket_book",
+            snapshot_date=snapshot_date,
+        ):
             return None
     held = load_held_roster()
     now = datetime.now(SEOUL)

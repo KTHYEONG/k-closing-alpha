@@ -59,7 +59,7 @@ from src.data.intraday_store import write_intraday_partition, write_tick_partiti
 from src.data.market_halts import HALT_REFERENCE_SYMBOL_COUNT, confirm_halt_minutes, write_halt_evidence
 from src.data.pit1520_panel import Pit1520PanelConfig, load_regular_bars, vendor_minute_gaps
 from src.data.session_calendar import SessionKind, resolve_session_day
-from src.data.trading_calendar import is_kis_trading_day, resolve_prev_trading_day_kis
+from src.data.trading_calendar import is_kis_trading_day, resolve_prev_trading_day_kis, trading_day_or_calendar
 from src.execution.paper_broker import HeldRoster, load_held_roster
 from src.tools.run_outcome import RUN_OUTCOME_DEGRADED, RUN_OUTCOME_SKIPPED, record_run_outcome
 from src.utils.cli_logging import CLI_LOG_FORMAT_TIMESTAMPED, configure_cli_logging
@@ -967,7 +967,12 @@ def run_intraday_archive(snapshot_date: str | None = None, bar_interval_minutes:
         dbsec_client = DbsecApiClient() if settings.DB_APP_KEY else None
         async with client.create_session() as session:
             await client.ensure_token(session)
-            if not await is_kis_trading_day(client, session, str(snap_date)):
+            if not await trading_day_or_calendar(
+                is_kis_trading_day(client, session, str(snap_date)),
+                session_day.kind,
+                stage="intraday_archive",
+                snapshot_date=str(snap_date),
+            ):
                 record_run_outcome(
                     "archive_intraday",
                     RUN_OUTCOME_SKIPPED,

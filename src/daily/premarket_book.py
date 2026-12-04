@@ -30,7 +30,7 @@ from src.data.capture_store import CaptureStore
 from src.data.capture_store import resolve_capture_root as _capture_root
 from src.data.research_roster import research_extras
 from src.data.session_calendar import SessionKind, resolve_session_day
-from src.data.trading_calendar import is_kis_trading_day, resolve_prev_trading_day_kis
+from src.data.trading_calendar import is_kis_trading_day, resolve_prev_trading_day_kis, trading_day_or_calendar
 from src.execution.paper_broker import load_held_roster
 from src.tools.run_outcome import RUN_OUTCOME_SKIPPED, record_run_outcome
 from src.utils.cli_logging import configure_cli_logging
@@ -148,7 +148,12 @@ async def _run_async(snapshot_date: str, profile: CollectionSettings) -> tuple[C
     store = CaptureStore(_capture_root(profile))
     async with clients[0].create_session() as broker_session:
         clients, degraded_slots = await prewarm_healthy_clients(clients, creds, broker_session)
-        if not await is_kis_trading_day(clients[0], broker_session, snapshot_date):
+        if not await trading_day_or_calendar(
+            is_kis_trading_day(clients[0], broker_session, snapshot_date),
+            session_day.kind,
+            stage="premarket_book",
+            snapshot_date=snapshot_date,
+        ):
             return None
         basis_day = (
             await resolve_prev_trading_day_kis(clients[0], broker_session, pd.Timestamp(snapshot_date))

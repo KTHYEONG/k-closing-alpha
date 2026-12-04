@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from pathlib import Path
 from typing import Any, Protocol
 
@@ -18,8 +18,12 @@ from src.backfill.altdata.krx_api import (
     fetch_krx_openapi_day_strict,
 )
 from src.config.market_session import MAX_PREV_TRADING_DAY_LOOKBACK
+from src.data.session_calendar import SessionKind
 
 logger = logging.getLogger(__name__)
+
+_ORACLE_UNAVAILABLE_ERRORS = (RuntimeError, OSError, aiohttp.ClientError, TimeoutError)
+_CALENDAR_TRUSTED_KINDS = frozenset({SessionKind.STANDARD, SessionKind.SHIFTED})
 
 _TRADING_DAY_CACHE: dict[str, bool] = {}
 
@@ -87,6 +91,26 @@ async def is_kis_trading_day(client: _IndexHistorySource, session: aiohttp.Clien
         raise RuntimeError(f"KIS trading-day oracle failed rt_cd={res.get('rt_cd')} msg={res.get('msg1', '')}")
     rows = res.get("output2") or []
     return any(str(r.get("stck_bsop_date", "")).strip() == ymd for r in rows)
+
+
+async def trading_day_or_calendar(oracle: Awaitable[bool], session_kind: SessionKind, *, stage: str, snapshot_date: str) -> bool:
+    """Await the KIS trading-day oracle; trust a verified session calendar when the oracle is unavailable.
+
+    A KIS answer (True or False) is returned unchanged. An oracle failure on a date the session calendar
+    already verified as STANDARD or SHIFTED resolves to True; any other session kind re-raises (fail closed).
+    """
+    try:
+        return await oracle
+    except _ORACLE_UNAVAILABLE_ERRORS as exc:
+        if session_kind not in _CALENDAR_TRUSTED_KINDS:
+            raise
+        logger.warning(
+            "[DATA] stage=%s status=ORACLE_UNAVAILABLE fallback=session_calendar date=%s error=%s",
+            stage,
+            snapshot_date,
+            type(exc).__name__,
+        )
+        return True
 
 
 async def resolve_prev_trading_day_kis(client: Any, session: Any, decision_date: pd.Timestamp, *, krx_is_trading_day: Callable[[pd.Timestamp], bool] | None = None, max_lookback_days: int = MAX_PREV_TRADING_DAY_LOOKBACK) -> pd.Timestamp:

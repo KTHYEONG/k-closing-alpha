@@ -3636,3 +3636,38 @@ def test_halt_reference_skips_failed_and_truncated_symbols(monkeypatch, tmp_path
     asyncio.run(archive_intraday._record_market_halt_evidence(_halt_run(tmp_path, ls)))
     assert "000004" in ls.calls
     assert market_halts.halt_minutes_for_day("2026-09-07", registry=[], root=tmp_path) == frozenset({124900})
+
+
+def test_archive_continues_when_kis_oracle_down_on_standard_day(monkeypatch, tmp_path) -> None:
+    from src.daily import archive_intraday
+    from src.data.capture_contracts import CaptureDataset
+
+    store = _archive_store(tmp_path)
+    _publish_cohort(store, "2026-09-29", ["005930", "000660"])
+    _publish_cohort(store, "2026-09-28", ["009900"])
+    entries_map = {
+        code: (_empty_bar_frame_for("2026-09-29"), _fake_entry(code, CaptureDataset.MINUTE_BARS, "regular", "UNKNOWN"))
+        for code in ("005930", "000660", "009900")
+    }
+    fake_collect, seen = _archive_fakes(entries_map)
+    _raw_archive_mocks(monkeypatch, tmp_path, fake_collect)
+    _seed_panel(tmp_path, {"2026-09-28": ["005930", "000660"], "2026-09-25": ["009900"]})
+
+    # Given: the KIS trading-day oracle raises on 2026-09-29, which the session calendar verifies as STANDARD
+    async def _oracle_down(_client, _session, _date):
+        raise RuntimeError("KIS trading-day oracle failed rt_cd=9 msg=network")
+
+    monkeypatch.setattr(archive_intraday, "is_kis_trading_day", _oracle_down)
+    outcomes: list[dict] = []
+    monkeypatch.setattr(
+        archive_intraday,
+        "record_run_outcome",
+        lambda job, outcome, **kw: outcomes.append({"job": job, "outcome": outcome, **kw}),
+    )
+
+    # When: the archive runs
+    archive_intraday.run_intraday_archive(snapshot_date="2026-09-29", profile=_raw_profile(tmp_path))
+
+    # Then: the run does not raise, collection proceeds, and no non_trading_day skip is recorded
+    assert seen["codes"]
+    assert all(item.get("reason") != "non_trading_day" for item in outcomes)

@@ -244,3 +244,65 @@ def test_predict_no_longer_imports_audit_tool() -> None:
         elif isinstance(node, ast.ImportFrom) and node.module:
             imported.add(node.module)
     assert "src.tools.daily_audit" not in imported
+
+
+def test_trading_day_or_calendar_passes_oracle_answer_through() -> None:
+    import asyncio
+
+    from src.data.session_calendar import SessionKind
+    from src.data.trading_calendar import trading_day_or_calendar
+
+    async def _oracle() -> bool:
+        return False
+
+    # Given: KIS oracle answers "closed" on a STANDARD session day
+    # When: awaited through the wrapper
+    # Then: the KIS answer wins over the calendar
+    result = asyncio.run(
+        trading_day_or_calendar(_oracle(), SessionKind.STANDARD, stage="intraday_archive", snapshot_date="2026-12-04")
+    )
+    assert result is False
+
+
+def test_trading_day_or_calendar_trusts_verified_calendar_on_oracle_failure(caplog) -> None:
+    import asyncio
+    import logging
+
+    from src.data.session_calendar import SessionKind
+    from src.data.trading_calendar import trading_day_or_calendar
+
+    async def _oracle() -> bool:
+        raise RuntimeError("KIS trading-day oracle failed rt_cd=9 msg=network")
+
+    # Given: oracle outage on a date the session calendar verified as STANDARD
+    # When: awaited through the wrapper
+    # Then: True is returned and one ORACLE_UNAVAILABLE WARNING names the class only
+    with caplog.at_level(logging.WARNING, logger="src.data.trading_calendar"):
+        result = asyncio.run(
+            trading_day_or_calendar(_oracle(), SessionKind.STANDARD, stage="aftermarket_book", snapshot_date="2026-12-04")
+        )
+    assert result is True
+    messages = [r.getMessage() for r in caplog.records if "status=ORACLE_UNAVAILABLE" in r.getMessage()]
+    assert messages == [
+        "[DATA] stage=aftermarket_book status=ORACLE_UNAVAILABLE fallback=session_calendar date=2026-12-04 error=RuntimeError"
+    ]
+
+
+def test_trading_day_or_calendar_fails_closed_on_unknown_calendar() -> None:
+    import asyncio
+
+    import pytest
+
+    from src.data.session_calendar import SessionKind
+    from src.data.trading_calendar import trading_day_or_calendar
+
+    async def _oracle() -> bool:
+        raise OSError("connection reset")
+
+    # Given: oracle outage on a date the session calendar could not verify
+    # When: awaited through the wrapper
+    # Then: the original OSError propagates
+    with pytest.raises(OSError, match="connection reset"):
+        asyncio.run(
+            trading_day_or_calendar(_oracle(), SessionKind.UNKNOWN, stage="intraday_archive", snapshot_date="2026-12-04")
+        )

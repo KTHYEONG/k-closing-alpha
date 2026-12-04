@@ -1286,3 +1286,122 @@ def test_engine_extraction_keeps_aftermarket_labels(tmp_path: Path) -> None:
     assert manifests
     assert all(m.context.run_id.startswith("aftermarket-book-") for m in manifests)
     assert {m.context.capture_reason for m in manifests} == {"aftermarket-book"}
+
+
+class _DeadlineClock:
+    """Fake wall clock: moves only when the scheduler sleeps or a fake request is in flight."""
+
+    def __init__(self, start: dt.datetime) -> None:
+        self.now = start
+
+    def __call__(self) -> dt.datetime:
+        return self.now
+
+    async def sleep(self, seconds: float) -> None:
+        self.now = self.now + dt.timedelta(seconds=seconds)
+
+
+class _OverrunClient(_StubClient):
+    """Each request lets the clock pass the round deadline, then hangs until the caller gives up."""
+
+    def __init__(self, clock: _DeadlineClock, **kwargs: Any) -> None:
+        super().__init__(**kwargs)
+        self._deadline_clock = clock
+
+    async def get_orderbook_snapshot(self, session: Any, code: str, market_div_code: str | None = None) -> dict[str, Any]:
+        self.calls.append((market_div_code, code))
+        self._deadline_clock.now = self._deadline_clock.now + dt.timedelta(seconds=2)
+        await asyncio.sleep(60)
+        return _listed_book()
+
+
+def _deadline_run(tmp_path: Path, client: Any, clock: _DeadlineClock, symbols: tuple[str, ...], **overrides: Any) -> tuple[Any, ...]:
+    from src.daily.aftermarket_book import run_aftermarket_book_capture
+
+    # One flush block per round keeps the sparse round's deadline entries unmerged with earlier missed rounds.
+    # The sparse instant 19:59:59 is the only round after the clock start, so its deadline is the 20:00 ceil (1 s away).
+    profile = _profile(
+        tmp_path,
+        COLLECTION_AFTERMARKET_BOOK_SPARSE_TIMES=("195959",),
+        COLLECTION_AFTERMARKET_BOOK_FLUSH_ROUNDS=1,
+        **overrides,
+    )
+    return _run(
+        run_aftermarket_book_capture(
+            "2026-09-29",
+            profile=profile,
+            store=_store(tmp_path),
+            clients=[client],
+            dense_symbols=symbols,
+            sparse_symbols=symbols,
+            now_fn=clock,
+            sleep_fn=clock.sleep,
+        )
+    )
+
+
+def test_request_overrunning_deadline_becomes_partial_deadline(tmp_path: Path) -> None:
+    """A request still in flight at the round deadline is recorded as a deadline miss and the run returns."""
+    import time
+
+    from src.data.capture_contracts import CaptureStatus
+
+    clock = _DeadlineClock(_seoul(2026, 9, 29, 19, 59, 58))
+    client = _OverrunClient(clock)
+
+    started = time.monotonic()
+    manifests = _deadline_run(tmp_path, client, clock, ("000001",))
+    elapsed = time.monotonic() - started
+
+    entries = [e for m in manifests for e in m.entries if e.scheduled_at == _seoul(2026, 9, 29, 19, 59, 59)]
+    assert entries
+    assert all(e.status == CaptureStatus.PARTIAL and e.reason == "deadline" for e in entries)
+    # The 1 s remaining budget bounds the real wait; a hung request must not hold the run.
+    assert elapsed < 10
+
+
+def test_queued_request_past_deadline_is_not_sent(tmp_path: Path) -> None:
+    """A request queued behind a deadline-overrunning request is never sent and is recorded as a deadline miss."""
+    from src.data.capture_contracts import CaptureStatus
+
+    clock = _DeadlineClock(_seoul(2026, 9, 29, 19, 59, 58))
+    client = _OverrunClient(clock)
+
+    manifests = _deadline_run(tmp_path, client, clock, ("000001", "000002"), COLLECTION_CONCURRENCY_PER_KEY=1)
+
+    assert len(client.calls) == 1
+    queued = [
+        e
+        for m in manifests
+        for e in m.entries
+        if e.scheduled_at == _seoul(2026, 9, 29, 19, 59, 59) and e.status == CaptureStatus.PARTIAL and e.rows == 0
+    ]
+    assert queued and all(e.reason == "deadline" for e in queued)
+
+
+def test_aftermarket_oracle_down_on_standard_day_still_captures(tmp_path: Path, monkeypatch: Any) -> None:
+    """A KIS trading-day oracle outage on a verified STANDARD session does not end the evening capture."""
+    import src.daily.aftermarket_book as book
+
+    profile = _profile(tmp_path, COLLECTION_AFTERMARKET_BOOK_SLOTS=("2", "3"))
+    monkeypatch.setattr("src.api.kis.client.KisApiClient", _StubClient)
+    monkeypatch.setenv("KIS_DATA_SLOTS", "2,3")
+    monkeypatch.setenv("KIS_DATA_2_APP_KEY", "key-2")
+    monkeypatch.setenv("KIS_DATA_2_APP_SECRET", "secret-2")
+    monkeypatch.setenv("KIS_DATA_3_APP_KEY", "key-3")
+    monkeypatch.setenv("KIS_DATA_3_APP_SECRET", "secret-3")
+
+    async def _oracle_down(client: Any, session: Any, snapshot_date: str) -> bool:
+        raise RuntimeError("KIS trading-day oracle failed rt_cd=9 msg=network")
+
+    class _EmptyLedger:
+        def load_open_positions(self) -> Any:
+            import pandas as pd
+
+            return pd.DataFrame({"symbol": pd.Series(dtype="str")})
+
+    monkeypatch.setattr(book, "is_kis_trading_day", _oracle_down)
+    monkeypatch.setattr(book.settings, "PARQUET_DIR", tmp_path / "parquet")
+    monkeypatch.setattr("src.execution.paper_broker.PaperLedger", _EmptyLedger)
+
+    assert _run(book._run_async("2026-09-29", profile)) is not None
