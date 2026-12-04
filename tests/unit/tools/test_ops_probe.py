@@ -53,3 +53,11 @@ def test_deploy_ships_probe_as_runtime_change() -> None:
     match = re.search(r"^NON_RUNTIME='(.+)'$", script, re.MULTILINE)
     assert match is not None
     assert re.search(match.group(1), "ops/probes/kca_probe.py") is None
+
+
+def test_a04_retired_from_probe_and_checklist() -> None:
+    checklist = (REPO / "docs" / "vps-checklist.md").read_text(encoding="utf-8")
+    retired = next(ln for ln in checklist.splitlines() if ln.startswith("- Retired IDs"))
+    assert '@check("A04")' not in PROBE.read_text(encoding="utf-8")
+    assert "`A04` → dropped 2026-12-04" in retired
+    assert not any(ln.startswith("| A04 |") for ln in checklist.splitlines())
