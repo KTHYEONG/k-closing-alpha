@@ -535,10 +535,15 @@ if W == "E":
     import pandas as pd
     runs("R01", [("collect", D, "15:20:00", 1), ("research-roster", D, "15:20:30", 1), ("predict", D, "15:21:00", 1), ("auction-close", D, "15:20:25", 1), ("order-entry", D, "15:21:15", 1),
                  ("finalize-close", D, "15:30:30", 1), ("order-reconcile-entry", D, "15:30:40", 1), ("paper-entry", D, "15:30:30", 1), ("postclose-snapshot", D, "15:31:30", 1)])
+    abstained = (lambda r: r is not None and f"{r['outcome']}:{r.get('reason', '')}" == "OK:admitted_below_top_k"
+                 and (r.get("metrics") or {}).get("n_picks") == 0)(outcomes(D).get("predict"))
+    # fewer admitted names than the certified top_k is a healthy abstain: no decision row, so nothing to enter
+    entry_ok = {"OK", "SKIPPED:trading_disabled"} | ({"SKIPPED:no_persisted_decision"} if abstained else set())
+    reconcile_ok = {"OK", "SKIPPED:trading_disabled"} | ({"SKIPPED:no_orders"} if abstained else set())
     o = expect("R02", D, {"predict": {"NO_DECISION:session_shifted", SHIFT_HOLD} if shifted(D) else {"OK"},
-                          "order_entry": {SHIFT_HOLD} if shifted(D) else {"OK", "SKIPPED:trading_disabled"},
+                          "order_entry": {SHIFT_HOLD} if shifted(D) else entry_ok,
                           "finalize_close": {SHIFT_HOLD, "OK:session_shifted"} if shifted(D) else {"OK"},
-                          "order_reconcile_entry": {SHIFT_HOLD} if shifted(D) else {"OK", "SKIPPED:trading_disabled"}})
+                          "order_reconcile_entry": {SHIFT_HOLD} if shifted(D) else reconcile_ok})
     c_decision(D)
     @check("Q01")
     def _():
