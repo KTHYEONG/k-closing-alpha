@@ -10,6 +10,7 @@ import re
 import uuid
 from collections.abc import Callable, Mapping, Sequence
 from datetime import date, datetime, time, timedelta
+from pathlib import Path
 from typing import Any
 
 import aiohttp
@@ -19,6 +20,7 @@ from src import settings
 from src.config.collection import CollectionSettings
 from src.data.capture_contracts import SEOUL, CaptureContext, CaptureDataset, CapturedResponse, CaptureStatus
 from src.data.capture_store import CaptureStore, resolve_capture_root
+from src.data.partition_eviction import is_evicted
 from src.data.research_store import research_partition_path, write_research_partition
 from src.tools.run_outcome import RUN_OUTCOME_DEGRADED, RUN_OUTCOME_OK, RUN_OUTCOME_SKIPPED, record_run_outcome
 from src.utils.cli_logging import configure_cli_logging
@@ -154,6 +156,11 @@ def _context(trading_day: date, run_id: str, upcode: str) -> CaptureContext:
     )
 
 
+def _published(path: Path) -> bool:
+    # An evicted partition was published and moved offsite; refetching it would fail at write time.
+    return path.exists() or is_evicted(path)
+
+
 async def run_sector_minute(
     *,
     profile: CollectionSettings,
@@ -185,7 +192,7 @@ async def run_sector_minute(
         trading_days,
         today=today,
         lookback_days=profile.COLLECTION_SECTOR_MINUTE_LOOKBACK_DAYS,
-        exists=lambda raw: research_partition_path(SECTOR_MINUTE_DATASET, raw).exists(),
+        exists=lambda raw: _published(research_partition_path(SECTOR_MINUTE_DATASET, raw)),
     )
     counts = {"dates_done": 0, "dates_failed": 0, "calls": 0}
     if not pending:

@@ -169,6 +169,22 @@ def test_idempotent_rerun_makes_no_requests(tmp_path: Path) -> None:
     assert counts == {"dates_done": 0, "dates_failed": 0, "calls": 0}
 
 
+def test_evicted_partition_is_not_refetched(tmp_path: Path) -> None:
+    from src.data.partition_eviction import tombstone_path
+
+    store = CaptureStore(tmp_path / "capture")
+    _run(store, _FakeLs(), BEFORE_DEADLINE)
+    for day in ("2026-11-27", "2026-11-30"):
+        path = research_partition_path(SECTOR_MINUTE_DATASET, day)
+        if path.exists():
+            tombstone_path(path).write_text("{}", encoding="utf-8")
+            path.unlink()
+    ls = _FakeLs()
+    counts = _run(store, ls, BEFORE_DEADLINE)
+    assert ls.bar_calls == []
+    assert counts == {"dates_done": 0, "dates_failed": 0, "calls": 0}
+
+
 def test_non_integer_volume_is_none() -> None:
     body = _body({**_bar("20261127", "090100"), "jdiff_vol": "10.5"})
     (row,) = sector_bar_rows("001", "2026-11-27", body, observed_at=OBSERVED, run_id="r")

@@ -484,7 +484,7 @@ def test_market_context_bounds_reject_invalid_values(overrides: dict[str, object
 def test_sector_minute_defaults_and_bounds() -> None:
     """Sector minute lookback stays within the measured vendor retention; the deadline stays in the morning window."""
     defaults = CollectionSettings(_env_file=None)
-    assert defaults.COLLECTION_SECTOR_MINUTE_LOOKBACK_DAYS == 90
+    assert defaults.COLLECTION_SECTOR_MINUTE_LOOKBACK_DAYS == 75
     assert defaults.COLLECTION_SECTOR_MINUTE_DEADLINE_HHMMSS == "075500"
     for overrides in (
         {"COLLECTION_SECTOR_MINUTE_LOOKBACK_DAYS": 0},
