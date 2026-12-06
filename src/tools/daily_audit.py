@@ -43,6 +43,7 @@ from src.config.market_session import (
     NXT_PREMARKET_HOUR_CEIL,
     NXT_PREMARKET_HOUR_FLOOR,
 )
+from src.daily.aftermarket_l1_supplement import read_l1_supplement_symbols
 from src.daily.archive import fetch_archive_snapshot
 from src.daily.archive_intraday import resolve_previous_archive_date
 from src.daily.auction_capture import NO_OPEN_TRADE_REASON, close_rounds, program_rounds
@@ -477,23 +478,32 @@ def _audit_slow_data(
     return ()
 
 
-def _audit_aftermarket_book(manifests: Sequence[CaptureManifest]) -> list[str]:
+def _audit_aftermarket_book(
+    manifests: Sequence[CaptureManifest], supplemented_symbols: frozenset[str] = frozenset()
+) -> list[str]:
     """Audit evening aftermarket order-book manifests for presence and entry completeness.
 
     Args:
         manifests: Verified manifests of the audited date.
+        supplemented_symbols: Symbols whose gaps the L1 supplement covers; such gaps report as ``supplemented``.
 
     Returns:
         Issue strings ``collection:aftermarket_book:<count>:<reason>`` with reasons
-        missing (no aftermarket-book manifest) or incomplete (PARTIAL/FAILED entries).
+        missing (no aftermarket-book manifest), incomplete (uncovered PARTIAL/FAILED entries) or
+        supplemented (covered PARTIAL/FAILED entries).
     """
     terminal = [m for m in manifests if m.context.capture_reason == "aftermarket-book"]
     if not terminal:
         return [_collection_issue("aftermarket_book", 0, "missing")]
-    bad = sum(1 for m in terminal for e in m.entries if e.status in (CaptureStatus.PARTIAL, CaptureStatus.FAILED))
-    if bad:
-        return [_collection_issue("aftermarket_book", bad, "incomplete")]
-    return []
+    bad = [e for m in terminal for e in m.entries if e.status in (CaptureStatus.PARTIAL, CaptureStatus.FAILED)]
+    covered = sum(1 for e in bad if e.symbol in supplemented_symbols)
+    uncovered = len(bad) - covered
+    issues: list[str] = []
+    if uncovered:
+        issues.append(_collection_issue("aftermarket_book", uncovered, "incomplete"))
+    if covered:
+        issues.append(_collection_issue("aftermarket_book", covered, "supplemented"))
+    return issues
 
 
 def _audit_premarket_book(manifests: Sequence[CaptureManifest]) -> list[str]:
@@ -596,7 +606,9 @@ def audit_collection_manifests(
         issues.extend(_audit_regular_bars(manifests, expected, session_clock))
     issues.extend(_audit_auction_sweeps(manifests, expected, profile, session_clock, audit_at))
     if session_clock == SessionClock.standard(trading_date):
-        issues.extend(_audit_aftermarket_book(manifests))
+        issues.extend(
+            _audit_aftermarket_book(manifests, read_l1_supplement_symbols(trading_date.isoformat()))
+        )
         issues.extend(_audit_premarket_book(manifests))
         issues.extend(_audit_market_context(manifests))
     issues.extend(_audit_slow_data(manifests, trading_date, audit_at))
@@ -1574,7 +1586,12 @@ def _format_bounded_issues(issues: Sequence[str]) -> str:
     return text
 
 
-_IGNORED_COLLECTION_SUFFIXES: tuple[str, ...] = (":incomplete_entries", ":disabled", ":raw_disabled")
+_IGNORED_COLLECTION_SUFFIXES: tuple[str, ...] = (
+    ":incomplete_entries",
+    ":disabled",
+    ":raw_disabled",
+    ":supplemented",
+)
 
 
 def _critical_collection_issues(collection_issues: Sequence[str]) -> list[str]:

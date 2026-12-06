@@ -7,6 +7,8 @@ import datetime as dt
 from pathlib import Path
 from typing import Any
 
+import pytest
+
 from src.execution.paper_broker import HeldRoster, load_held_roster
 
 
@@ -1405,3 +1407,95 @@ def test_aftermarket_oracle_down_on_standard_day_still_captures(tmp_path: Path, 
     monkeypatch.setattr("src.execution.paper_broker.PaperLedger", _EmptyLedger)
 
     assert _run(book._run_async("2026-09-29", profile)) is not None
+
+
+def _stub_supplement_env(tmp_path: Path, monkeypatch: Any, profile: Any) -> list[tuple[str, list[str]]]:
+    import pandas as pd
+
+    import src.daily.aftermarket_book as book
+
+    monkeypatch.setattr("src.api.kis.client.KisApiClient", _StubClient)
+    monkeypatch.setenv("KIS_DATA_SLOTS", "2,3")
+    monkeypatch.setenv("KIS_DATA_2_APP_KEY", "key-2")
+    monkeypatch.setenv("KIS_DATA_2_APP_SECRET", "secret-2")
+    monkeypatch.setenv("KIS_DATA_3_APP_KEY", "key-3")
+    monkeypatch.setenv("KIS_DATA_3_APP_SECRET", "secret-3")
+
+    async def _trading_day(client: Any, session: Any, snapshot_date: str) -> bool:
+        return True
+
+    class _EmptyLedger:
+        def load_open_positions(self) -> Any:
+            return pd.DataFrame({"symbol": pd.Series(dtype="str")})
+
+    monkeypatch.setattr(book, "is_kis_trading_day", _trading_day)
+    monkeypatch.setattr(book.settings, "PARQUET_DIR", tmp_path / "parquet")
+    monkeypatch.setattr("src.execution.paper_broker.PaperLedger", _EmptyLedger)
+    monkeypatch.setattr(book, "resolve_book_universes", lambda *a, **k: (("000001",), ("000002", "000001")))
+    monkeypatch.setattr(book, "research_extras", lambda *a, **k: ["000003"])
+
+    calls: list[tuple[str, list[str]]] = []
+
+    async def _supplement(snapshot_date: str, symbols: Any, **kwargs: Any) -> None:
+        calls.append((snapshot_date, list(symbols)))
+
+    class _NoLsClient:
+        pass
+
+    monkeypatch.setattr(book, "run_l1_supplement", _supplement)
+    monkeypatch.setattr(book, "LsApiClient", _NoLsClient)
+    return calls
+
+
+def test_supplement_runs_after_capture(tmp_path: Path, monkeypatch: Any) -> None:
+    """The supplement runs once over the sparse and research union and leaves the capture result intact."""
+    import src.daily.aftermarket_book as book
+
+    profile = _profile(tmp_path, COLLECTION_AFTERMARKET_BOOK_SLOTS=("2", "3"))
+    calls = _stub_supplement_env(tmp_path, monkeypatch, profile)
+    sentinel = ("capture-result",)
+
+    async def _capture(*args: Any, **kwargs: Any) -> Any:
+        return sentinel
+
+    monkeypatch.setattr(book, "run_aftermarket_book_capture", _capture)
+
+    assert _run(book._run_async("2026-09-23", profile)) == sentinel
+    assert calls == [("2026-09-23", ["000001", "000002", "000003"])]
+
+
+def test_supplement_runs_when_capture_raises(tmp_path: Path, monkeypatch: Any) -> None:
+    """A failing capture still runs the supplement and its RuntimeError propagates."""
+    import src.daily.aftermarket_book as book
+
+    profile = _profile(tmp_path, COLLECTION_AFTERMARKET_BOOK_SLOTS=("2", "3"))
+    calls = _stub_supplement_env(tmp_path, monkeypatch, profile)
+
+    async def _capture(*args: Any, **kwargs: Any) -> Any:
+        raise RuntimeError("capture failed")
+
+    monkeypatch.setattr(book, "run_aftermarket_book_capture", _capture)
+
+    with pytest.raises(RuntimeError, match="capture failed"):
+        _run(book._run_async("2026-09-23", profile))
+    assert len(calls) == 1
+
+
+def test_supplement_failure_does_not_change_capture_result(tmp_path: Path, monkeypatch: Any) -> None:
+    """A supplement that raises after a successful capture leaves the capture return value intact."""
+    import src.daily.aftermarket_book as book
+
+    profile = _profile(tmp_path, COLLECTION_AFTERMARKET_BOOK_SLOTS=("2", "3"))
+    _stub_supplement_env(tmp_path, monkeypatch, profile)
+    sentinel = ("capture-result",)
+
+    async def _capture(*args: Any, **kwargs: Any) -> Any:
+        return sentinel
+
+    async def _failing_supplement(*args: Any, **kwargs: Any) -> None:
+        raise RuntimeError("supplement broke")
+
+    monkeypatch.setattr(book, "run_aftermarket_book_capture", _capture)
+    monkeypatch.setattr(book, "run_l1_supplement", _failing_supplement)
+
+    assert _run(book._run_async("2026-09-23", profile)) == sentinel

@@ -27,6 +27,7 @@ logger = logging.getLogger(__name__)
 _YMD_RE = re.compile(r"^\d{8}$")
 _HHMMSS_RE = re.compile(r"^\d{6}$")
 _UPCODE_RE = re.compile(r"^[0-9]{3}$")
+_SHCODE_RE = re.compile(r"^[0-9A-Z]{6}$")
 _LS_OK_RSP_CD = "00000"
 
 LS_AUTH_REJECTED_RSP_CODES: frozenset[str] = AUTH_REJECTION_CODES["ls"]
@@ -571,6 +572,30 @@ class LsApiClient(SharedTokenClientMixin):
             upcode,
             {"t1485InBlock": {"upcode": upcode, "gubun": "1" if phase == "open" else "2"}},
             path="/indtp/market-data",
+        )
+        return body
+
+    async def get_orderbook_l1_series(self, session: aiohttp.ClientSession, symbol: str) -> dict[str, Any]:
+        """Return the vendor t1471 level-1 order-book series body for one symbol.
+
+        Args:
+            session: Open HTTP session.
+            symbol: Six-character KRX short code.
+
+        Returns:
+            The vendor body, unchanged; latest 500 one-minute slices on the unified venue.
+
+        Raises:
+            ValueError: ``symbol`` is not six ASCII letters or digits.
+        """
+        if not _SHCODE_RE.fullmatch(symbol):
+            raise ValueError("symbol must be six ASCII letters or digits")
+        body, _ = await self._post_tr(
+            session,
+            "t1471",
+            symbol,
+            {"t1471InBlock": {"shcode": symbol, "gubun": "01", "time": "", "cnt": "500", "exchgubun": "U"}},
+            path="/stock/market-data",
         )
         return body
 

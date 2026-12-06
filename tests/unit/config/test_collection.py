@@ -494,3 +494,9 @@ def test_sector_minute_defaults_and_bounds() -> None:
     ):
         with pytest.raises(ValueError, match=r"COLLECTION_SECTOR_MINUTE|sector minute"):
             CollectionSettings(_env_file=None, **overrides)
+
+
+def test_aftermarket_l1_supplement_budget_default() -> None:
+    from src.config.collection import CollectionSettings
+
+    assert CollectionSettings().COLLECTION_AFTERMARKET_L1_SUPPLEMENT_BUDGET_SECONDS == 900

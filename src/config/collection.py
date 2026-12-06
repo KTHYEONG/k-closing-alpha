@@ -89,6 +89,7 @@ class CollectionSettings(EnvSettings):
         COLLECTION_AFTERMARKET_BOOK_DENSE_SECONDS: Dense aftermarket book spacing, default 60.
         COLLECTION_AFTERMARKET_BOOK_SPARSE_TIMES: Full-cohort sweep instants, default eleven evening times.
         COLLECTION_AFTERMARKET_BOOK_FLUSH_ROUNDS: Rounds buffered before a normalized flush, default 15.
+        COLLECTION_AFTERMARKET_L1_SUPPLEMENT_BUDGET_SECONDS: LS L1 supplement fetch budget after the NXT ceil, default 900.
         COLLECTION_PREMARKET_BOOK_SLOTS: Explicit premarket book key slots, default ("4").
         COLLECTION_PREMARKET_BOOK_DENSE_SECONDS: Dense premarket book spacing, default 60.
         COLLECTION_PREMARKET_BOOK_SPARSE_TIMES: HHMMSS full-cohort sweep instants inside the NXT premarket window,
@@ -191,6 +192,7 @@ class CollectionSettings(EnvSettings):
         default=("154500", "160500", "163000", "170000", "173000", "180000", "183000", "190000", "193000", "195000", "195800")
     )
     COLLECTION_AFTERMARKET_BOOK_FLUSH_ROUNDS: int = Field(default=15, gt=0)
+    COLLECTION_AFTERMARKET_L1_SUPPLEMENT_BUDGET_SECONDS: int = Field(default=900, gt=0)
     COLLECTION_PREMARKET_BOOK_SLOTS: Annotated[tuple[str, ...], NoDecode] = Field(default=("4",))
     COLLECTION_PREMARKET_BOOK_DENSE_SECONDS: int = Field(default=60, gt=0)
     COLLECTION_PREMARKET_BOOK_SPARSE_TIMES: tuple[str, ...] = Field(default=("080100", "082000", "083500", "084500"))

@@ -1538,3 +1538,23 @@ def test_ls_sector_bars_rejects_bad_inputs(upcode: str, trading_date: str) -> No
     client = _ls_client()
     with pytest.raises(ValueError, match=r"upcode must|trading_date must"):
         asyncio.run(client.get_sector_minute_bars(object(), upcode, trading_date))
+
+
+def test_ls_orderbook_l1_request_shape(monkeypatch: pytest.MonkeyPatch) -> None:
+    client = _ls_client()
+    body = {"rsp_cd": "00000", "t1471OutBlock1": [{"time": "160100"}]}
+    session = _capture_send(monkeypatch, body)
+    assert asyncio.run(client.get_orderbook_l1_series(session, "005930")) == body
+    assert session.urls == [f"{client.base_url}/stock/market-data"]
+    assert session.json_bodies[0] == {
+        "t1471InBlock": {"shcode": "005930", "gubun": "01", "time": "", "cnt": "500", "exchgubun": "U"},
+        "tr_cd": "t1471",
+    }
+    assert isinstance(session.json_bodies[0]["t1471InBlock"]["cnt"], str)
+
+
+@pytest.mark.parametrize("symbol", ["5930", "0059300", "00593-", ""])
+def test_ls_orderbook_l1_rejects_bad_symbol(symbol: str) -> None:
+    client = _ls_client()
+    with pytest.raises(ValueError, match="six ASCII"):
+        asyncio.run(client.get_orderbook_l1_series(object(), symbol))

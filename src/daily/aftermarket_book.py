@@ -14,6 +14,8 @@ from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Any, Literal
 
+import aiohttp
+
 from src import settings
 from src.api.kis.key_pool import (
     kis_key_id,
@@ -22,6 +24,7 @@ from src.api.kis.key_pool import (
     resolve_research_credentials,
     token_cache_path,
 )
+from src.api.ls.client import LsApiClient
 from src.config.collection import CollectionSettings
 from src.config.market_session import (
     INTRADAY_SESSION_KRX_AFTERMARKET,
@@ -32,6 +35,7 @@ from src.config.market_session import (
     NXT_AFTERMARKET_HOUR_FLOOR,
     NXT_MARKET_DIV_CODE,
 )
+from src.daily.aftermarket_l1_supplement import run_l1_supplement
 from src.data.capture_contracts import (
     GOOD_ENTRY_STATES,
     SEOUL,
@@ -815,17 +819,51 @@ async def _run_async(snapshot_date: str, profile: CollectionSettings) -> tuple[C
         available_by=now,
         exclude=set(sparse_symbols),
     )
-    return await run_aftermarket_book_capture(
-        snapshot_date,
-        profile=profile,
-        store=store,
-        clients=clients,
-        dense_symbols=dense_symbols,
-        sparse_symbols=sparse_symbols,
-        roster_incomplete=not held.ok,
-        degraded_slots=degraded_slots,
-        research_symbols=research_symbols,
-    )
+    try:
+        return await run_aftermarket_book_capture(
+            snapshot_date,
+            profile=profile,
+            store=store,
+            clients=clients,
+            dense_symbols=dense_symbols,
+            sparse_symbols=sparse_symbols,
+            roster_incomplete=not held.ok,
+            degraded_slots=degraded_slots,
+            research_symbols=research_symbols,
+        )
+    finally:
+        await _run_l1_supplement_safely(
+            snapshot_date,
+            trading_day,
+            sorted(set(sparse_symbols) | set(research_symbols)),
+            profile,
+        )
+
+
+async def _run_l1_supplement_safely(
+    snapshot_date: str,
+    trading_day: date,
+    symbols: Sequence[str],
+    profile: CollectionSettings,
+) -> None:
+    not_before = _at_hhmmss(trading_day, NXT_AFTERMARKET_HOUR_CEIL) + timedelta(seconds=60)
+    deadline = not_before + timedelta(seconds=profile.COLLECTION_AFTERMARKET_L1_SUPPLEMENT_BUDGET_SECONDS)
+    try:
+        async with aiohttp.ClientSession() as session:
+            await run_l1_supplement(
+                snapshot_date,
+                symbols,
+                client=LsApiClient(),
+                session=session,
+                not_before=not_before,
+                deadline=deadline,
+            )
+    except Exception as exc:
+        logger.warning(
+            "[DATA] stage=aftermarket_l1_supplement status=FAIL date=%s error=%s",
+            snapshot_date,
+            type(exc).__name__,
+        )
 
 
 def main(argv: list[str] | None = None) -> None:

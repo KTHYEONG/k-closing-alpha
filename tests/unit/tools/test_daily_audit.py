@@ -6484,3 +6484,72 @@ def test_audit_decision_counts_predict_degraded(monkeypatch, tmp_path, predict_o
 
     assert result["decision"] is decided
 
+
+
+def _aftermarket_manifest_with_entries(symbol_statuses):
+    from datetime import datetime
+
+    from src.data.capture_contracts import CaptureDataset, CaptureManifest, CaptureStatus, CoverageEntry
+
+    moment = datetime.fromisoformat("2026-12-04T20:00:00+09:00")
+    entries = tuple(
+        CoverageEntry(
+            symbol=symbol,
+            dataset=CaptureDataset.ORDERBOOK,
+            venue="KRX",
+            session="regular",
+            scheduled_at=None,
+            status=status,
+            rows=1,
+            first_event_time=moment,
+            last_event_time=moment,
+            reason="aftermarket-book",
+            raw_refs=(),
+        )
+        for symbol, status in symbol_statuses
+    )
+    return CaptureManifest(
+        schema_version=1,
+        context=_capture_context("2026-12-04", "run-1", CaptureDataset.ORDERBOOK, "aftermarket-book"),
+        cohort=None,
+        completed_at=moment,
+        entries=entries,
+        artifacts=(),
+        status=CaptureStatus.PARTIAL,
+    )
+
+
+def test_aftermarket_gap_supplemented_not_alerting() -> None:
+    """Gaps fully covered by the L1 supplement stay visible but never alert."""
+    from src.data.capture_contracts import CaptureStatus
+    from src.tools import daily_audit
+
+    partial = CaptureStatus.PARTIAL
+    manifest = _aftermarket_manifest_with_entries([("000001", partial), ("000002", partial), ("000003", partial)])
+    issues = daily_audit._audit_aftermarket_book(
+        [manifest], frozenset({"000001", "000002", "000003"})
+    )
+    assert issues == ["collection:aftermarket_book:3:supplemented"]
+    assert daily_audit._critical_collection_issues(issues) == []
+
+
+def test_aftermarket_gap_partially_supplemented() -> None:
+    """Uncovered gaps keep alerting while covered gaps are reported as supplemented."""
+    from src.data.capture_contracts import CaptureStatus
+    from src.tools import daily_audit
+
+    partial = CaptureStatus.PARTIAL
+    manifest = _aftermarket_manifest_with_entries([("000001", partial), ("000002", partial), ("000003", partial)])
+    issues = daily_audit._audit_aftermarket_book([manifest], frozenset({"000001", "000002"}))
+    assert set(issues) == {"collection:aftermarket_book:1:incomplete", "collection:aftermarket_book:2:supplemented"}
+    assert daily_audit._critical_collection_issues(issues) == ["collection:aftermarket_book:1:incomplete"]
+
+
+def test_aftermarket_gap_without_supplement_unchanged() -> None:
+    """With no supplemented symbols the gap reports as incomplete exactly as before."""
+    from src.data.capture_contracts import CaptureStatus
+    from src.tools import daily_audit
+
+    partial = CaptureStatus.PARTIAL
+    manifest = _aftermarket_manifest_with_entries([("000001", partial), ("000002", partial), ("000003", partial)])
+    assert daily_audit._audit_aftermarket_book([manifest]) == ["collection:aftermarket_book:3:incomplete"]
