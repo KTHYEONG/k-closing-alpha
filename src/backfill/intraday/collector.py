@@ -25,6 +25,7 @@ if TYPE_CHECKING:
 from src.api.auth_rejection import AUTH_REJECTION_CODES, RATE_LIMIT_RSP_CODES, is_kis_data_auth_rejected
 from src.config.collection import CollectionSettings
 from src.config.market_session import (
+    DECISION_WINDOW_START_HHMMSS,
     INTRADAY_SESSION_KRX_AFTERMARKET,
     INTRADAY_SESSION_NXT_AFTERMARKET,
     INTRADAY_SESSION_NXT_PREMARKET,
@@ -416,6 +417,17 @@ def _is_all_zero_price_frame(frame: pd.DataFrame) -> bool:
         and bool((frame["close"].fillna(0) == 0).all())
         and bool((frame["volume"].fillna(0) == 0).all())
     )
+
+
+def _drop_kis_closing_call_carry_rows(frame: pd.DataFrame, code: str) -> pd.DataFrame:
+    in_call_window = (frame["ts_hms"] >= int(DECISION_WINDOW_START_HHMMSS)) & (
+        frame["ts_hms"] < int(KRX_REGULAR_HOUR_CEIL)
+    )
+    carry = in_call_window & (frame["volume"] == 0)
+    dropped = int(carry.sum())
+    if dropped:
+        logger.debug("[DATA] stage=bars symbol=%s kis_call_carry_dropped=%d", code, dropped)
+    return frame.loc[~carry].reset_index(drop=True)
 
 
 def _has_nonpositive_price(frame: pd.DataFrame) -> bool:
@@ -881,6 +893,8 @@ async def _kis_bar_attempt(
             symbol=code, dataset=dataset, venue=venue, session=session_tag,
             status=CaptureStatus.FAILED, rows=0, reason=f"normalize:{_redacted_error(e)}", refs=refs,
         )
+    if session_tag == INTRADAY_SESSION_REGULAR:
+        frame = _drop_kis_closing_call_carry_rows(frame, code)
     if frame.empty:
         if market_div_code == NXT_MARKET_DIV_CODE:
             # 해당 일자에 NXT 봉이 없는 종목은 KIS가 직전 거래일 행을 돌려주고 영업일 게이트가 전부 걸러낸다

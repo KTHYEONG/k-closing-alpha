@@ -3,6 +3,8 @@ from __future__ import annotations
 import asyncio
 from unittest.mock import AsyncMock
 
+import pandas as pd
+
 from src.backfill.intraday.collector import collect_intraday_bars
 from src.data.capture_contracts import SEOUL as _KST
 
@@ -3653,3 +3655,72 @@ def test_tag_is_sanitized_and_bounded() -> None:
     assert re.fullmatch(r"[A-Za-z0-9_:-]+", reason)
     tag = reason.split("vendor_failure:", 1)[1]
     assert 0 < len(tag) <= 32
+
+
+def _collect_kis_regular_frame(tmp_path, rows):
+    from src.backfill.intraday.collector import collect_intraday_bars
+
+    store = _capture_store(tmp_path)
+    profile = _capture_profile(tmp_path, {"kis:kis-chart": "KRX"})
+    delivered = {}
+    asyncio.run(
+        collect_intraday_bars(
+            _KisBars(rows), None, ["005930"], "2026-09-04", 1,
+            profile=profile, capture_store=store, run_id="run-kis-call",
+            on_symbol=lambda symbol, frame, entry: delivered.update({symbol: (frame, entry)}),
+        )
+    )
+    return delivered["005930"]
+
+
+def test_kis_regular_drops_zero_volume_closing_call_rows(tmp_path) -> None:
+    rows = [
+        _kis_bar_row("151900", vol="5"),
+        _kis_bar_row("152000", vol="0"),
+        _kis_bar_row("152500", vol="0"),
+        _kis_bar_row("152900", vol="0"),
+        _kis_bar_row("153000", vol="0"),
+    ]
+
+    frame, entry = _collect_kis_regular_frame(tmp_path, rows)
+
+    assert frame["ts_hms"].tolist() == [151900, 153000]
+    assert entry.status.value == "COMPLETE"
+    assert entry.rows == 2
+
+
+def test_kis_regular_keeps_traded_closing_call_rows(tmp_path) -> None:
+    rows = [
+        _kis_bar_row("151900", vol="5"),
+        _kis_bar_row("152000", vol="7"),
+        _kis_bar_row("152100", vol="0"),
+        _kis_bar_row("153000", vol="0"),
+    ]
+
+    frame, _ = _collect_kis_regular_frame(tmp_path, rows)
+
+    assert frame["ts_hms"].tolist() == [151900, 152000, 153000]
+
+
+def test_kis_regular_keeps_pre_call_zero_volume_rows(tmp_path) -> None:
+    rows = [
+        _kis_bar_row("151800", vol="0"),
+        _kis_bar_row("151900", vol="3"),
+        _kis_bar_row("153000", vol="0"),
+    ]
+
+    frame, _ = _collect_kis_regular_frame(tmp_path, rows)
+
+    assert frame["ts_hms"].tolist() == [151800, 151900, 153000]
+
+
+def test_drop_kis_closing_call_carry_rows_empty_frame() -> None:
+    from src.backfill.intraday.collector import _drop_kis_closing_call_carry_rows
+    from src.data.intraday_schema import normalize_bar_frame
+
+    empty = normalize_bar_frame(pd.DataFrame(), "kis", "2026-09-04", "005930")
+
+    result = _drop_kis_closing_call_carry_rows(empty, "005930")
+
+    assert result.empty
+    assert list(result.columns) == list(empty.columns)
