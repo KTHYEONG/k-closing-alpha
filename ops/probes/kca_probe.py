@@ -282,8 +282,13 @@ def p_ledger(d, p, morning):
     def _():
         nav = pd.read_parquet(ROOT / "paper/nav.parquet")
         nav["day"] = nav["as_of_date"].astype(str).str[:10]
-        row = nav[nav["day"] == str(p if shifted(d) else d)]  # no nav row is written on a SHIFTED day
-        gap = abs(float(row.iloc[-1]["nav"]) - float(row.iloc[-1]["cash"]) - float(row.iloc[-1]["open_market_value"])) if len(row) else float("nan")
+        basis = str(p if shifted(d) else d)  # no nav row is written on a SHIFTED day
+        row = nav[nav["day"] == basis]
+        # With no P lots to exit, paper_exit SKIPs and D's first nav row comes from the 15:34 entry; judge P's row.
+        if morning and not len(row) and not len(fills[(fills["side"].astype(str) == "buy") & (fills["dd"] == str(p))]):
+            basis = str(p)
+            row = nav[nav["day"] == basis]
+        gap =abs(float(row.iloc[-1]["nav"]) - float(row.iloc[-1]["cash"]) - float(row.iloc[-1]["open_market_value"])) if len(row) else float("nan")
         dup = int(nav.duplicated(["day"]).sum())
         cc = nav.sort_values("day")["cumulative_cost"].astype(float).diff().dropna()
         tr = pd.read_parquet(ROOT / "paper/trades.parquet")
@@ -291,7 +296,7 @@ def p_ledger(d, p, morning):
         net = float((tr["gross_pnl"].astype(float) - tr["cost"].astype(float) - tr["net_pnl"].astype(float)).abs().max())
         dupf = int(pd.read_parquet(ROOT / "paper/fills.parquet")["order_id"].duplicated().sum())
         out("P03", lv(not len(row) or gap > 1.0 or dup > 0 or bool((cc < -1e-9).any()) or fric > 0 or net > 1.0 or dupf > 0),
-            nav_minus_cash_mv=round(gap, 2), dup_nav_days=dup, cost_monotone=not bool((cc < -1e-9).any()), zero_friction=fric, max_net_err=round(net, 2), dup_fill_ids=dupf, nav=int(row.iloc[-1]["nav"]) if len(row) else "absent")
+            nav_minus_cash_mv=round(gap, 2), dup_nav_days=dup, cost_monotone=not bool((cc < -1e-9).any()), zero_friction=fric, max_net_err=round(net, 2), dup_fill_ids=dupf, nav=int(row.iloc[-1]["nav"]) if len(row) else "absent", basis=basis)
     if morning:
         return
     @check("P01")

@@ -34,7 +34,7 @@
 | B05 | BACKUP | Last weekday prune logged its summary with no failed step; remote `_deleted` has nothing older than 30 d at the last prune; fewer than 7 day dirs due next (D1 cap) | M, N | 21:20 | P2 (cap risk P1) |
 | P01 | PAPER | D entry recorded once: entry orders == top-k rows (no duplicate order_id/symbol), or a NO_DECISION row | E (M) | 15:45 | P0 |
 | P02 | PAPER | Every P lot has a `<entry>:exit:<D>` sell and a `trades` row; no open lot with decision_date < D | O (M) | 09:30 | P0 |
-| P03 | PAPER | Conservation: \|nav − cash − open_market_value\| ≤ 1 KRW for D, one nav row per day, cumulative cost monotone, friction > 0 on every trade, net = gross − cost, fill ids unique | O, E (M) | 09:35 / 15:45 | P0 |
+| P03 | PAPER | Conservation: \|nav − cash − open_market_value\| ≤ 1 KRW for D (O after a no-entry P: no exit, so D's first nav row is the 15:34 entry; judge P, printed as `basis=`), one nav row per day, cumulative cost monotone, friction > 0 on every trade, net = gross − cost, fill ids unique | O, E (M) | 09:35 / 15:45 | P0 |
 | P04 | PAPER | Causality: `input_available ≤ inference_started ≤ decided < 15:30:00` for every top-k row, and no entry fill before the last `decided_at` | E (M) | 15:45 | P0 |
 | P06 | PAPER | Shadow orders (`data/orders/<env>/journal.jsonl` via outcome metrics): `n_unknown=0`, `n_unknown_unresolved_total=0`, `n_missing_at_broker=0`, no shortfall, `n_lots`/`n_picks` fully accounted for | O, E | 09:35 / 15:45 | P0 |
 

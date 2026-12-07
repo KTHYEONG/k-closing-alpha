@@ -61,3 +61,19 @@ def test_a04_retired_from_probe_and_checklist() -> None:
     assert '@check("A04")' not in PROBE.read_text(encoding="utf-8")
     assert "`A04` → dropped 2026-12-04" in retired
     assert not any(ln.startswith("| A04 |") for ln in checklist.splitlines())
+
+
+def test_p03_o_window_judges_p_when_nothing_to_exit() -> None:
+    # 2026-12-07: P (12-04) had no entry, paper_exit SKIPped, and P03 FAILed on the absent D nav row.
+    tree = ast.parse(PROBE.read_text(encoding="utf-8"))
+    p_ledger = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "p_ledger")
+    p03 = next(
+        n for n in ast.walk(p_ledger)
+        if isinstance(n, ast.FunctionDef) and any(
+            isinstance(d, ast.Call) and getattr(d.args[0], "value", None) == "P03" for d in n.decorator_list
+        )
+    )
+    body = ast.unparse(p03)
+    assert "if morning and (not len(row))" in body
+    assert "basis = str(p)" in body
+    assert "basis=basis" in body
