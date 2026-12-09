@@ -348,7 +348,10 @@ def test_pacing_shared_slots(tmp_path: Path) -> None:
 
 
 def test_rate_table_lookup() -> None:
-    assert rate_for("kiwoom", "ka10079") == 5.0
+    assert rate_for("kiwoom", "ka10079") == 2.8
+    assert rate_for("kiwoom", "ka10080") == 2.8
+    assert rate_for("kiwoom", "ka90005") == 2.8
+    assert rate_for("kiwoom", "ka10027") == 5.0
     assert rate_for("dbsec", None) == 20.0
     assert rate_for("dbsec", "chart") == 4.0
     assert rate_for("ls", None) == pytest.approx(1.0 / 1.05)
@@ -377,7 +380,7 @@ def test_vendored_copy_hash_pinned() -> None:
     lines = src.read_text(encoding="utf-8").splitlines()
     assert lines[0] == "# canonical: krx-alpha/deploy/shared/host_broker_contract.py contract=v1"
     digest = hashlib.sha256(src.read_bytes()).hexdigest()
-    assert digest == "f1d63e22493355082d1afadb87fbe1a8eed3c8f6aedd8123cd8f5598691637a7"
+    assert digest == "77091836f6f3cc37da19a7fda1f061108eb66b6e049edbfb60736f60276d784a"
     assert isinstance(TokenRecord(access_token="x", issued_at=_NOW, expires_at=None, generation=1), TokenRecord)
     assert TokenStoreLockTimeout.__name__ == "TokenStoreLockTimeout"
 
