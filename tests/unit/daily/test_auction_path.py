@@ -239,7 +239,7 @@ def test_auction_path_writes_only_complete_symbols(tmp_path, monkeypatch) -> Non
     assert recorded and recorded[0][1] == "DEGRADED"
 
 
-def test_auction_path_halted_symbol_is_unknown_not_complete(tmp_path, monkeypatch) -> None:
+def test_auction_path_symbol_without_close_auction_is_no_trades(tmp_path, monkeypatch) -> None:
     _live_settings(monkeypatch, tmp_path)
     _recorded(monkeypatch)
     store = _seed_store(tmp_path, ["000001"])
@@ -257,8 +257,68 @@ def test_auction_path_halted_symbol_is_unknown_not_complete(tmp_path, monkeypatc
             now=lambda: READY_NOW,
         )
     )
+    assert manifest.entries[0].status == CaptureStatus.NO_TRADES
+    assert manifest.entries[0].reason == "no_close_auction"
+    assert manifest.status == CaptureStatus.COMPLETE
+    assert not auction_path_store.auction_path_partition_path(DATE).exists()
+
+
+def test_auction_path_fill_without_indicative_stays_unknown(tmp_path, monkeypatch) -> None:
+    _live_settings(monkeypatch, tmp_path)
+    recorded = _recorded(monkeypatch)
+    store = _seed_store(tmp_path, ["000001"])
+    client = _FakeClient({"000001": {"termination": "crossed_time_floor", "rows": [_row("153001", sell="100")]}})
+
+    import asyncio
+
+    manifest = asyncio.run(
+        auction_path.run_auction_path_capture(
+            snapshot_date=DATE,
+            profile=CollectionSettings(),
+            client=client,  # type: ignore[arg-type]
+            session=object(),
+            store=store,
+            now=lambda: READY_NOW,
+        )
+    )
     assert manifest.entries[0].status == CaptureStatus.UNKNOWN
     assert manifest.entries[0].reason == "no_indicative_rows"
+    assert manifest.status == CaptureStatus.PARTIAL
+    assert recorded[0][1] == "DEGRADED"
+    assert recorded[0][2]["reason"] == "partial_entries"
+
+
+def test_auction_path_outcome_counts_no_trades(tmp_path, monkeypatch) -> None:
+    _live_settings(monkeypatch, tmp_path)
+    recorded = _recorded(monkeypatch)
+    store = _seed_store(tmp_path, ["000001", "000002"])
+    client = _FakeClient(
+        {
+            "000001": {"termination": "crossed_time_floor", "rows": [_row("152500"), _row("153001", sell="100")]},
+            "000002": {"termination": "crossed_time_floor", "rows": [_row("151900", buy="3")]},
+        }
+    )
+
+    import asyncio
+
+    manifest = asyncio.run(
+        auction_path.run_auction_path_capture(
+            snapshot_date=DATE,
+            profile=CollectionSettings(),
+            client=client,  # type: ignore[arg-type]
+            session=object(),
+            store=store,
+            now=lambda: READY_NOW,
+        )
+    )
+    by_symbol = {entry.symbol: entry for entry in manifest.entries}
+    assert by_symbol["000001"].status == CaptureStatus.COMPLETE
+    assert by_symbol["000002"].status == CaptureStatus.NO_TRADES
+    assert manifest.status == CaptureStatus.COMPLETE
+    _, outcome, kwargs = recorded[0]
+    assert outcome == "OK"
+    assert kwargs["reason"] == ""
+    assert kwargs["metrics"]["no_trades"] == 1
 
 
 def test_auction_path_token_throttle_fails_remaining_without_retry(tmp_path, monkeypatch) -> None:

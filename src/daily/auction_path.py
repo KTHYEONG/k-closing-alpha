@@ -210,7 +210,11 @@ async def run_auction_path_capture(
             entry = _entry(symbol, CaptureStatus.COMPLETE, _REASON, len(frame), refs, started)
             kept = frame
         elif terminal == "crossed_time_floor":
-            entry = _entry(symbol, CaptureStatus.UNKNOWN, "no_indicative_rows", 0, refs, started)
+            n_fill = int((frame["kind"] == AuctionPathRowKind.AUCTION_FILL.value).sum()) if len(frame) else 0
+            if n_fill == 0:
+                entry = _entry(symbol, CaptureStatus.NO_TRADES, "no_close_auction", 0, refs, started)
+            else:
+                entry = _entry(symbol, CaptureStatus.UNKNOWN, "no_indicative_rows", 0, refs, started)
         elif terminal == "exhausted":
             entry = _entry(symbol, CaptureStatus.UNKNOWN, "exhausted_before_floor", 0, refs, started)
         else:
@@ -269,13 +273,15 @@ async def run_auction_path_capture(
     n_complete = sum(1 for item in entries if item.status == CaptureStatus.COMPLETE)
     n_partial = sum(1 for item in entries if item.status == CaptureStatus.PARTIAL)
     n_failed = sum(1 for item in entries if item.status == CaptureStatus.FAILED)
+    n_no_trades = sum(1 for item in entries if item.status == CaptureStatus.NO_TRADES)
     logger.info(
-        "[DATA] stage=auction_path status=%s symbols=%d complete=%d partial=%d failed=%d rows=%d pages=%d",
+        "[DATA] stage=auction_path status=%s symbols=%d complete=%d partial=%d failed=%d no_trades=%d rows=%d pages=%d",
         status.value,
         len(entries),
         n_complete,
         n_partial,
         n_failed,
+        n_no_trades,
         rows_written,
         total_pages,
     )
@@ -283,11 +289,13 @@ async def run_auction_path_capture(
         "auction_path",
         RUN_OUTCOME_OK if status == CaptureStatus.COMPLETE else RUN_OUTCOME_DEGRADED,
         run_date=snapshot_date,
+        reason="" if status == CaptureStatus.COMPLETE else "partial_entries",
         metrics={
             "symbols": len(entries),
             "complete": n_complete,
             "partial": n_partial,
             "failed": n_failed,
+            "no_trades": n_no_trades,
             "unknown": sum(1 for item in entries if item.status == CaptureStatus.UNKNOWN),
             "rows": rows_written,
             "pages": total_pages,

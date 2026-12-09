@@ -106,3 +106,20 @@ def test_r02_e_window_accepts_only_unfilled_entry_reconcile() -> None:
     assert len(p06) == 1
     warn_arg = p06[0].args[1].args[1]
     assert ast.unparse(warn_arg) == "rc.get('n_filled') != rc.get('n_intents')"
+
+
+def test_c15_share_uses_scan_present_rows() -> None:
+    # 2026-12-09: cohort names outside the Kiwoom ranking scan are NaN by design; the share is judged over scanned rows.
+    tree = ast.parse(PROBE.read_text(encoding="utf-8"))
+    c15 = next(
+        n for n in ast.walk(tree)
+        if isinstance(n, ast.FunctionDef) and any(
+            isinstance(d, ast.Call) and getattr(d.args[0], "value", None) == "C15" for d in n.decorator_list
+        )
+    )
+    body = ast.unparse(c15)
+    assert "'kiwoom_received_at' in x" in body
+    assert "x['kiwoom_received_at'].notna()" in body
+    assert "scanned['kiwoom_cntr_str'].notna().mean()" in body
+    assert "scan_rows == 0" in body
+    assert "scan_rows=scan_rows" in body

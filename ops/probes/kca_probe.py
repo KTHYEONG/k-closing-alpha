@@ -234,9 +234,11 @@ def c_research_n(d):
         x = pd.read_parquet(p)
         dec = sorted((CAP / f"decision/{d}").glob("*/input.parquet"))
         n_cohort = len(pd.read_parquet(dec[-1], columns=["종목코드"])) if dec else -1
-        cntr = float(x["kiwoom_cntr_str"].notna().mean()) if len(x) else 0.0
-        out("C15", lv(False, len(x) != n_cohort or cntr < 0.9 or not research_p(d, "investor_estimate_decision").exists()),
-            rows=len(x), cohort=n_cohort, cntr_str_share=round(cntr, 3))
+        scanned = x[x["kiwoom_received_at"].notna()] if "kiwoom_received_at" in x else x.iloc[:0]
+        scan_rows = len(scanned)
+        cntr = float(scanned["kiwoom_cntr_str"].notna().mean()) if scan_rows else 0.0
+        out("C15", lv(False, len(x) != n_cohort or scan_rows == 0 or cntr < 0.9 or not research_p(d, "investor_estimate_decision").exists()),
+            rows=len(x), cohort=n_cohort, scan_rows=scan_rows, cntr_str_share=round(cntr, 3))
 def c_decision(d):
     @check("C01")
     def _():
