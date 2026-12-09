@@ -253,7 +253,7 @@ def test_kiwoom_client_ensure_token() -> None:
     client = KiwoomApiClient(app_key="k", secret_key="s")
     session = scripted_session(
         [],
-        token_bodies=[{"token": "mock_tok", "return_code": 0, "expires_dt": "20261002151006"}],
+        token_bodies=[{"token": "mock_tok", "return_code": 0, "expires_dt": "20301002151006"}],
     )
 
     token = asyncio.run(client.ensure_token(session))
@@ -273,7 +273,7 @@ def test_kiwoom_client_ensure_token_concurrent_calls_lock_and_request_once() -> 
         [],
         token_bodies=[
             FakeBrokerResponse(
-                body={"token": "tok_123", "return_code": 0, "expires_dt": "20261002151006"},
+                body={"token": "tok_123", "return_code": 0, "expires_dt": "20301002151006"},
                 enter_delay=0.01,
             )
         ],
@@ -1591,7 +1591,7 @@ class _FakeKiwoomSession:
     def post(self, url: str, headers: dict, json: dict) -> _FakeResp:
         if url.endswith("/oauth2/token"):
             self.token_calls += 1
-            return _FakeResp({"token": f"tok-{self.token_calls}", "return_code": 0, "expires_dt": "20261002151006"})
+            return _FakeResp({"token": f"tok-{self.token_calls}", "return_code": 0, "expires_dt": "20301002151006"})
         self.tr_calls.append({"auth": headers["authorization"], "cont": headers["cont-yn"], "key": headers["next-key"], "body": dict(json)})
         body, status = self.tr_responses.pop(0)
         return _FakeResp(body, status)
@@ -1722,11 +1722,11 @@ def test_kiwoom_issue_token_returns_vendor_expiry() -> None:
     from src.api.kiwoom.client import KiwoomApiClient
 
     seen: dict = {}
-    session = _token_session({"token": "live-tok", "return_code": 0, "expires_dt": "20261002151006"}, seen)
+    session = _token_session({"token": "live-tok", "return_code": 0, "expires_dt": "20301002151006"}, seen)
     issued = asyncio.run(KiwoomApiClient(app_key="k", secret_key="s").issue_token(session))
 
     assert issued.token == "live-tok"
-    assert issued.expires_at == datetime(2026, 10, 2, 15, 10, 6, tzinfo=_SEOUL)
+    assert issued.expires_at == datetime(2030, 10, 2, 15, 10, 6, tzinfo=_SEOUL)
     assert seen["url"].endswith("/oauth2/token")
     assert seen["headers"]["User-Agent"] == "curl/8.5.0"
 
@@ -1753,7 +1753,7 @@ def test_kiwoom_ensure_token_delegates_to_issue_token() -> None:
     from src.api.kiwoom.client import KiwoomApiClient
 
     client = KiwoomApiClient(app_key="k", secret_key="s")
-    session = _token_session({"token": "live-tok", "return_code": 0, "expires_dt": "20261002151006"}, {})
+    session = _token_session({"token": "live-tok", "return_code": 0, "expires_dt": "20301002151006"}, {})
     assert asyncio.run(client.ensure_token(session)) == "live-tok"
     assert client.token == "live-tok"
 
@@ -1894,7 +1894,7 @@ def test_kiwoom_post_tr_unconvertible_headers_become_empty() -> None:
     assert data == body
 
 
-_KIWOOM_TOKEN_BODY = {"token": "tok-1", "return_code": 0, "expires_dt": "20261002151006"}
+_KIWOOM_TOKEN_BODY = {"token": "tok-1", "return_code": 0, "expires_dt": "20301002151006"}
 _KIWOOM_EXP_BODY = {"return_code": 3, "return_msg": "인증에 실패했습니다[8005:Token이 유효하지 않습니다]"}
 
 
@@ -2810,3 +2810,59 @@ def test_kiwoom_get_krx_minute_chart_maps_vendor_and_transport_errors() -> None:
     transport = asyncio.run(client.get_krx_minute_chart(object(), "005930", "2026-09-04"))
     assert transport["rt_cd"] == "1"
     assert transport["output2"] == []
+
+
+def _publish_shared(client: KiwoomApiClient, token: str, *, rotate_from: str | None = None) -> None:
+    from src.api.shared_token import IssuedToken
+
+    async def _issue() -> IssuedToken:
+        return IssuedToken(token, 3600.0)
+
+    store = client._token_store()
+    asyncio.run(store.get_or_issue(_issue) if rotate_from is None else store.replace_rejected(rotate_from, _issue))
+
+
+def test_kiwoom_client_adopts_shared_record() -> None:
+    _publish_shared(KiwoomApiClient(app_key="k", secret_key="s"), "shared-tok")
+    client = KiwoomApiClient(app_key="k", secret_key="s")
+    session = _FakeKiwoomSession([_OK])
+    asyncio.run(client._post_tr(session, "ka10079", "/api/dostk/chart", {}))
+    assert session.token_calls == 0
+    assert session.tr_calls[0]["auth"] == "Bearer shared-tok"
+
+
+def test_kiwoom_issue_publishes_record() -> None:
+    client = KiwoomApiClient(app_key="k", secret_key="s")
+    session = _FakeKiwoomSession([])
+    token = asyncio.run(client.ensure_token(session))
+    assert session.token_calls == 1
+    record = client._token_store().read()
+    assert record is not None
+    assert record.access_token == token
+    assert record.expires_at is not None
+    assert abs((record.expires_at - datetime(2030, 10, 2, 15, 10, 6, tzinfo=_SEOUL)).total_seconds()) < 1
+
+
+def test_kiwoom_auth_reject_replaces_via_cas() -> None:
+    client = KiwoomApiClient(app_key="k", secret_key="s")
+    _publish_shared(client, "stale-tok")
+    before = client._token_store().read()
+    assert before is not None
+    session = _FakeKiwoomSession([_EXPIRED, _OK])
+    asyncio.run(client._post_tr(session, "ka10079", "/api/dostk/chart", {}))
+    after = client._token_store().read()
+    assert session.token_calls == 1
+    assert [c["auth"] for c in session.tr_calls] == ["Bearer stale-tok", "Bearer tok-1"]
+    assert after is not None and after.access_token == "tok-1"
+    assert after.generation == before.generation + 1
+
+
+def test_kiwoom_peer_rotated_token_adopted() -> None:
+    client = KiwoomApiClient(app_key="k", secret_key="s")
+    _publish_shared(client, "old-tok")
+    session = _FakeKiwoomSession([_EXPIRED, _OK])
+    assert asyncio.run(client.ensure_token(session)) == "old-tok"
+    _publish_shared(KiwoomApiClient(app_key="k", secret_key="s"), "peer-tok", rotate_from="old-tok")
+    asyncio.run(client._post_tr(session, "ka10079", "/api/dostk/chart", {}))
+    assert session.token_calls == 0
+    assert [c["auth"] for c in session.tr_calls] == ["Bearer old-tok", "Bearer peer-tok"]

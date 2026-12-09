@@ -1,4 +1,4 @@
-"""Host-shared token lifecycle shared by the LS, Toss and DB Securities REST clients."""
+"""Host-shared token lifecycle shared by the LS, Toss, DB Securities and Kiwoom REST clients."""
 
 from __future__ import annotations
 
@@ -18,9 +18,9 @@ __all__ = ["SharedTokenClientMixin"]
 
 
 class SharedTokenClientMixin:
-    """LS/Toss/DB host-shared token lifecycle bound to one vendor id."""
+    """LS/Toss/DB/Kiwoom host-shared token lifecycle bound to one vendor id."""
 
-    _TOKEN_VENDOR: ClassVar[Literal["ls", "toss", "dbsec"]]
+    _TOKEN_VENDOR: ClassVar[Literal["ls", "toss", "dbsec", "kiwoom"]]
     _TOKEN_EXPIRY_MARGIN_SECONDS: ClassVar[float]
     _TOKEN_ISSUE_THROTTLE_POLICY: ClassVar[IssueThrottlePolicy]
     _TOKEN_THROTTLED_ERROR: ClassVar[type[TokenIssueThrottled]] = TokenIssueThrottled

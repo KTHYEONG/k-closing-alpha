@@ -8,12 +8,13 @@ import math
 import re
 from collections.abc import Callable, Collection
 from dataclasses import dataclass, field
-from datetime import datetime
-from typing import TYPE_CHECKING, Any, Final, Literal
+from datetime import UTC, datetime
+from typing import TYPE_CHECKING, Any, ClassVar, Final, Literal
 
 from aiohttp import ClientError
 
 from src.api._common import SEOUL_TZ, deadline_remaining, now_seoul, resolve_chart_budget, validate_target_ymd
+from src.api._token_client import SharedTokenClientMixin
 from src.api._transport import RetryPolicy, send_with_auth_retry
 from src.api.auth_rejection import (
     AUTH_REJECTION_CODES,
@@ -21,6 +22,7 @@ from src.api.auth_rejection import (
     is_auth_rejected,
 )
 from src.api.kis.rate_limit import HostPacedRateLimiter, vendor_limiter
+from src.api.shared_token import IssuedToken, TokenIssueThrottled
 from src.config import settings
 from src.data.capture_contracts import RawCaptureError
 
@@ -171,7 +173,12 @@ def _parse_kiwoom_expires_dt(raw: Any) -> datetime:
     return naive.replace(tzinfo=SEOUL_TZ)
 
 
-class KiwoomApiClient:
+class KiwoomApiClient(SharedTokenClientMixin):
+    _TOKEN_VENDOR = "kiwoom"  # noqa: S105 - vendor id, not a secret
+    _TOKEN_EXPIRY_MARGIN_SECONDS = 300.0
+    _TOKEN_ISSUE_THROTTLE_POLICY = "raise"  # noqa: S105 - policy label, not a secret
+    _TOKEN_THROTTLED_ERROR: ClassVar[type[TokenIssueThrottled]] = TokenIssueThrottled
+
     def __init__(self, app_key: str | None = None, secret_key: str | None = None, base_url: str | None = None) -> None:
         """Bind credentials and retry policy, preferring explicit arguments over the live Settings instance.
 
@@ -184,7 +191,6 @@ class KiwoomApiClient:
         self.secret_key = secret_key or settings.KIWOOM_SECRET_KEY
         self.base_url = base_url or settings.KIWOOM_BASE_URL
         self.token: str | None = None
-        self._token_lock: asyncio.Lock | None = None
         self._rate_limit_max_retries: int = int(settings.KIWOOM_RATE_LIMIT_MAX_RETRIES)
         self._rate_limit_backoff: float = float(settings.KIWOOM_RATE_LIMIT_BACKOFF_SECONDS)
 
@@ -192,7 +198,7 @@ class KiwoomApiClient:
         return vendor_limiter("kiwoom", self.app_key or "", api_id)
 
     def reset_token(self) -> None:
-        """Drop the cached token so the next request fetches one; the vendor reuses a live token and expires it ~24h after issuance."""
+        """Drop the cached token so the next request adopts or issues one from the host-shared store."""
         self.token = None
 
     async def issue_token(self, session: aiohttp.ClientSession) -> KiwoomIssuedToken:
@@ -215,6 +221,12 @@ class KiwoomApiClient:
         self.token = token
         return KiwoomIssuedToken(token=token, expires_at=expires_at)
 
+    async def _issue_token(self, session: aiohttp.ClientSession) -> IssuedToken:
+        """Vendor issuance for the host-shared store; the store publishes the record, not this method."""
+        issued = await self.issue_token(session)
+        remaining = (issued.expires_at - datetime.now(UTC)).total_seconds()
+        return IssuedToken(issued.token, max(0.0, remaining))
+
     async def revoke_token(self, session: aiohttp.ClientSession, token: str) -> None:
         """Revoke the given token (Kiwoom au10002) so the next issuance starts a new 24h phase.
 
@@ -233,39 +245,9 @@ class KiwoomApiClient:
         if body.get("return_code") != 0:
             raise RuntimeError(f"Kiwoom token revocation failed: {body.get('return_code')}")
 
-    async def ensure_token(self, session: aiohttp.ClientSession) -> str:
-        if self.token:
-            return self.token
-        if self._token_lock is None:
-            self._token_lock = asyncio.Lock()
-        async with self._token_lock:
-            if self.token:
-                return self.token
-            issued = await self.issue_token(session)
-            return issued.token
-
     @staticmethod
     def _is_auth_expired(data: Any) -> bool:
         return is_auth_rejected("kiwoom", 200, data)
-
-    async def _refresh_rejected_token(self, session: aiohttp.ClientSession, rejected_token: str) -> None:
-        """Replace a token the vendor rejected, at most once across concurrent callers (compare-and-swap).
-
-        Under the same ``_token_lock`` that ``ensure_token`` uses: if ``self.token`` is set and differs from
-        ``rejected_token``, a concurrent caller already rotated it, so it is adopted with no issuance. Otherwise a
-        token is issued through ``issue_token``. ``self.token`` is never cleared. Clearing it would make concurrent
-        requests send ``Bearer None`` and start a cascade of re-issuance. A cancellation mid-issuance leaves the
-        previous token in place.
-
-        Raises:
-            RuntimeError: Token issuance failed (propagated from ``issue_token``).
-        """
-        if self._token_lock is None:
-            self._token_lock = asyncio.Lock()
-        async with self._token_lock:
-            if self.token and self.token != rejected_token:
-                return
-            await self.issue_token(session)
 
     async def _post_tr(
         self,
@@ -279,8 +261,8 @@ class KiwoomApiClient:
     ) -> tuple[dict[str, Any], dict[str, str]]:
         """POST one Kiwoom TR and return (json body, response headers).
 
-        Kiwoom expires the shared per-key token 24h after issuance and hands the same live token to every issuer,
-        so a long run can hold an expired token. An auth rejection (``return_code ==
+        Tokens come from the host-shared store (``SharedTokenClientMixin``) and Kiwoom expires each one 24h after
+        issuance, so a long run can hold an expired token. An auth rejection (``return_code ==
         KIWOOM_AUTH_EXPIRED_RETURN_CODE`` with ``KIWOOM_AUTH_EXPIRED_MSG_CODE`` in ``return_msg``; HTTP 401 alone is
         not a rejection for this vendor) triggers one compare-and-swap refresh and an identical replay that does
         not consume a rate-limit attempt. HTTP 429 is retried after ``KIWOOM_RATE_LIMIT_BACKOFF_SECONDS`` up to

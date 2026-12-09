@@ -5,9 +5,9 @@ from __future__ import annotations
 import argparse
 import asyncio
 import logging
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any, Literal
 from zoneinfo import ZoneInfo
 
@@ -52,47 +52,51 @@ def expiry_in_protected_window(expires_at: datetime, windows: Sequence[str]) -> 
 
 
 async def rotate_kiwoom_token(
-    client: KiwoomApiClient, session: Any, *, windows: Sequence[str], dry_run: bool
+    client: KiwoomApiClient,
+    session: Any,
+    *,
+    windows: Sequence[str],
+    dry_run: bool,
+    clock: Callable[[], datetime] = lambda: datetime.now(UTC),
 ) -> RotationOutcome:
-    """Move the shared Kiwoom token's expiry out of protected windows.
+    """Move the host-shared Kiwoom token's expiry out of protected windows.
 
-    Issues (receives) the live token; if its expiry is already outside every protected
-    window, does nothing. Otherwise revokes it and issues a fresh one, then re-checks.
+    Leaves a usable record whose expiry is outside every protected window untouched. Otherwise revokes a usable
+    record and replaces it through the shared store, so the new token is published for every consumer on the host.
 
     Returns:
-        RotationOutcome(status in {"UNCHANGED", "ROTATED", "DRY_RUN"}, previous_expiry,
-        new_expiry).
+        RotationOutcome(status in {"UNCHANGED", "ROTATED", "DRY_RUN"}, previous_expiry, new_expiry).
 
     Raises:
-        RuntimeError: Revocation or reissuance failed, or the reissued token's expiry is
-            still inside a protected window. The CLI exits non-zero so OnFailure alerts.
+        RuntimeError: Revocation or reissuance failed, or the reissued token's expiry is unknown or still inside a
+            protected window. The CLI exits non-zero so OnFailure alerts.
     """
-    issued = await client.issue_token(session)
-    previous = issued.expires_at
-    if not expiry_in_protected_window(previous, windows):
-        outcome = RotationOutcome(status="UNCHANGED", previous_expiry=previous, new_expiry=previous)
-        logger.info(
-            "[SYS] stage=kiwoom_token_rotate status=%s prev_expiry=%s new_expiry=%s",
-            outcome.status,
-            outcome.previous_expiry.isoformat(),
-            outcome.new_expiry.isoformat(),
-        )
-        return outcome
+    store = client._token_store()
+    record = store.read()
+    now = clock()
+    margin = timedelta(seconds=client._TOKEN_EXPIRY_MARGIN_SECONDS)
+    known = record.expires_at if record is not None else None
+    usable = known is not None and known - margin > now
+    if known is not None and usable and not expiry_in_protected_window(known, windows):
+        return _log_outcome("UNCHANGED", known, known)
+    previous = known if known is not None else now
     if dry_run:
-        outcome = RotationOutcome(status="DRY_RUN", previous_expiry=previous, new_expiry=previous)
-        logger.info(
-            "[SYS] stage=kiwoom_token_rotate status=%s prev_expiry=%s new_expiry=%s",
-            outcome.status,
-            outcome.previous_expiry.isoformat(),
-            outcome.new_expiry.isoformat(),
-        )
-        return outcome
-    await client.revoke_token(session, issued.token)
-    client.reset_token()
-    reissued = await client.issue_token(session)
-    if expiry_in_protected_window(reissued.expires_at, windows):
+        return _log_outcome("DRY_RUN", previous, previous)
+    if record is not None:
+        if usable:
+            await client.revoke_token(session, record.access_token)
+        replaced = await store.replace_rejected(record.access_token, lambda: client._issue_token(session))
+    else:
+        replaced = await store.get_or_issue(lambda: client._issue_token(session))
+    if replaced.expires_at is None:
+        raise RuntimeError("Kiwoom reissued token expiry unknown")
+    if expiry_in_protected_window(replaced.expires_at, windows):
         raise RuntimeError("Kiwoom reissued token expiry still inside a protected window")
-    outcome = RotationOutcome(status="ROTATED", previous_expiry=previous, new_expiry=reissued.expires_at)
+    return _log_outcome("ROTATED", previous, replaced.expires_at)
+
+
+def _log_outcome(status: RotationStatus, previous: datetime, new: datetime) -> RotationOutcome:
+    outcome = RotationOutcome(status=status, previous_expiry=previous, new_expiry=new)
     logger.info(
         "[SYS] stage=kiwoom_token_rotate status=%s prev_expiry=%s new_expiry=%s",
         outcome.status,
