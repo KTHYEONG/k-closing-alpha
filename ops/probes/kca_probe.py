@@ -544,7 +544,8 @@ if W == "E":
                  and (r.get("metrics") or {}).get("n_picks") == 0)(outcomes(D).get("predict"))
     # fewer admitted names than the certified top_k is a healthy abstain: no decision row, so nothing to enter
     entry_ok = {"OK", "SKIPPED:trading_disabled"} | ({"SKIPPED:no_persisted_decision"} if abstained else set())
-    reconcile_ok = {"OK", "SKIPPED:trading_disabled"} | ({"SKIPPED:no_orders"} if abstained else set())
+    # an unfilled closing-auction limit buy is idle cash, not money at risk (alert_policy); P06 WARNs it
+    reconcile_ok = {"OK", "SKIPPED:trading_disabled", "DEGRADED:partial_or_unfilled"} | ({"SKIPPED:no_orders"} if abstained else set())
     o = expect("R02", D, {"predict": {"NO_DECISION:session_shifted", SHIFT_HOLD} if shifted(D) else {"OK"},
                           "order_entry": {SHIFT_HOLD} if shifted(D) else entry_ok,
                           "finalize_close": {SHIFT_HOLD, "OK:session_shifted"} if shifted(D) else {"OK"},

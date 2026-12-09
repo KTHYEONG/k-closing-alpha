@@ -77,3 +77,32 @@ def test_p03_o_window_judges_p_when_nothing_to_exit() -> None:
     assert "if morning and (not len(row))" in body
     assert "basis = str(p)" in body
     assert "basis=basis" in body
+
+
+def test_r02_e_window_accepts_only_unfilled_entry_reconcile() -> None:
+    # 2026-12-09: mock entry 468670 stayed unfilled at close; R02 FAILed although P06 already WARNs it.
+    tree = ast.parse(PROBE.read_text(encoding="utf-8"))
+    e_block = next(
+        n for n in tree.body
+        if isinstance(n, ast.If) and isinstance(n.test, ast.Compare) and isinstance(n.test.left, ast.Name)
+        and n.test.left.id == "W" and getattr(n.test.comparators[0], "value", None) == "E"
+    )
+    assigns = [
+        n for n in ast.walk(e_block)
+        if isinstance(n, ast.Assign) and any(isinstance(t, ast.Name) and t.id == "reconcile_ok" for t in n.targets)
+    ]
+    assert len(assigns) == 1
+    degraded = {
+        c.value for c in ast.walk(assigns[0].value)
+        if isinstance(c, ast.Constant) and isinstance(c.value, str) and c.value.startswith("DEGRADED")
+    }
+    assert degraded == {"DEGRADED:partial_or_unfilled"}
+    p06 = [
+        n for n in ast.walk(e_block)
+        if isinstance(n, ast.Call) and isinstance(n.func, ast.Name) and n.func.id == "out"
+        and len(n.args) > 1 and isinstance(n.args[1], ast.Call) and getattr(n.args[1].func, "id", "") == "lv"
+        and getattr(n.args[0], "value", None) == "P06"
+    ]
+    assert len(p06) == 1
+    warn_arg = p06[0].args[1].args[1]
+    assert ast.unparse(warn_arg) == "rc.get('n_filled') != rc.get('n_intents')"
