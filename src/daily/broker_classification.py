@@ -322,7 +322,8 @@ async def run_broker_classification(
                     store,
                     trading_day=day.trading_date,
                     run_id=run_id,
-                    endpoint=_DESIGNATION_ENDPOINT,
+                    # One artifact per jongchk: both lists share run_id and page 0, so the endpoint must differ.
+                    endpoint=f"{_DESIGNATION_ENDPOINT}-jongchk{check}",
                     started=started,
                     received=received,
                     payload={"t1404OutBlock1": rows, "jongchk": check},

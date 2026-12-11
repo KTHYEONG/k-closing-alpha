@@ -212,3 +212,18 @@ def test_main_returns_quietly_on_success(monkeypatch) -> None:
 
     monkeypatch.setattr(mod, "run_broker_classification", succeeding)
     assert mod.main() is None
+
+
+def test_real_capture_store_keeps_one_artifact_per_designation_list(monkeypatch, tmp_path) -> None:
+    from src.data.capture_store import CaptureStore
+
+    history = tmp_path / "history"
+    history.mkdir()
+    monkeypatch.setattr(research_store, "settings", SimpleNamespace(HISTORY_DIR=history))
+    root = tmp_path / "capture"
+    monkeypatch.setattr(mod, "CaptureStore", lambda *_a, **_k: CaptureStore(root))
+    recorder = _Recorder()
+    assert _run(_FakeLs(_measured_master(), admin=["723450"], caution=["223450"]), recorder) == 0
+    assert recorder.outcomes[0][0] == RUN_OUTCOME_OK
+    dirs = {p.name for p in root.rglob("*") if p.is_dir()}
+    assert {"t8436", f"t1404-jongchk{mod._ADMIN_CHECK}", f"t1404-jongchk{mod._CAUTION_CHECK}"} <= dirs
