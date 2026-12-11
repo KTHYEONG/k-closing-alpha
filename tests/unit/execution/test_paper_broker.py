@@ -1,22 +1,6 @@
 from __future__ import annotations
 
 
-def test_size_order_qty_floors_to_whole_shares() -> None:
-    import pytest
-
-    from src.execution.paper_broker import size_order_qty
-
-    # Given / When / Then: 10,000,000 * 1/3 / 33,000 = 101.01... -> 101주
-    assert size_order_qty(10_000_000, 1 / 3, 33_000) == 101
-    # And: 시드가 1주 값에도 못 미치면 0주
-    assert size_order_qty(10_000, 1.0, 33_000) == 0
-    # And: 비정상 입력은 fail-closed
-    with pytest.raises(ValueError, match="price"):
-        size_order_qty(10_000_000, 0.5, 0)
-    with pytest.raises(ValueError, match="allocation"):
-        size_order_qty(10_000_000, 0.0, 1_000)
-
-
 def test_decide_fill_buy_limit_and_market_paths() -> None:
     import pandas as pd
 
@@ -613,20 +597,6 @@ def test_load_open_positions_survives_symbol_reentry_after_close(tmp_path) -> No
     assert open_pos["decision_date"].tolist() == ["2026-09-08", "2026-09-09"]
 
 
-def test_investable_capital_reserves_buy_fee_and_caps_at_seed() -> None:
-    from src.execution.paper_broker import investable_capital
-
-    # Then: 시드 전액 현금이면 편도 수수료분을 남기고 시드 이하로 캡
-    assert investable_capital(10_000_000, 10_000_000) == 9_999_636
-    # Then: 누적 수익으로 현금이 시드를 넘어도 사이징은 시드 기준
-    assert investable_capital(12_000_000, 10_000_000) == 10_000_000
-    # Then: 미청산 포지션으로 줄어든 현금 기준
-    assert investable_capital(999_673, 10_000_000) == 999_636
-    # Then: 음수/0 현금은 신규 진입 불가
-    assert investable_capital(-5, 10_000_000) == 0
-    assert investable_capital(0, 10_000_000) == 0
-
-
 def test_build_open_auction_fill_uses_open_price_and_auction_timestamp() -> None:
     import pandas as pd
 
@@ -1008,22 +978,6 @@ def test_record_note_rejects_empty_reason_and_operator(tmp_path) -> None:
         )
 
 
-def test_sizing_price_rounds_up_and_validates() -> None:
-    import pytest
-
-    from src.execution.paper_broker import sizing_price
-
-    # Then: 버퍼 없이 결정가 그대로, 버퍼는 올림
-    assert sizing_price(10000, 0.0) == 10000
-    assert sizing_price(10000, 15.0) == 10015
-    assert sizing_price(9999, 1.0) == 10000
-    # And: 비정상 입력은 fail-closed
-    with pytest.raises(ValueError, match="decision_price"):
-        sizing_price(0, 0.0)
-    with pytest.raises(ValueError, match="buffer_bp"):
-        sizing_price(1000, -1.0)
-
-
 def test_order_record_accepts_missed_auction_and_insufficient_cash() -> None:
     import pandas as pd
 
@@ -1064,7 +1018,7 @@ def test_side_fee_floors_to_whole_won() -> None:
         assert isinstance(side_fee_krw(notional), int)
 
 
-def test_single_fee_definition_outside_investable_capital() -> None:
+def test_side_fee_is_defined_only_in_side_fee_krw() -> None:
     import ast
     from pathlib import Path
 
@@ -1077,7 +1031,7 @@ def test_single_fee_definition_outside_investable_capital() -> None:
             offenders.append(str(path))
             continue
         tree = ast.parse(text)
-        allowed = {"side_fee_krw", "investable_capital"}
+        allowed = {"side_fee_krw"}
         for index, line in enumerate(text.splitlines(), start=1):
             if "PAPER_BROKERAGE_SIDE_BP / 10_000" not in line:
                 continue

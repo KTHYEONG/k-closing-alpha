@@ -38,6 +38,7 @@ from src.daily.archive import fetch_archive_snapshot
 from src.daily.predict import load_topk_decision
 from src.data.session_calendar import SessionDay, SessionKind, resolve_session_day, trading_session_gate
 from src.data.trading_calendar import is_kis_trading_day
+from src.execution.order_contract import EntryPick, buffered_limit_price, size_entry_orders
 from src.execution.paper_broker import (
     ORDER_STATUS_FILLED,
     ORDER_STATUS_INSUFFICIENT_CASH,
@@ -52,12 +53,9 @@ from src.execution.paper_broker import (
     build_auction_fill,
     build_nav_snapshot,
     build_open_auction_fill,
-    investable_capital,
     order_record,
     refresh_trade_ledgers,
     side_fee_krw,
-    size_order_qty,
-    sizing_price,
 )
 from src.tools.run_outcome import RUN_OUTCOME_DEGRADED, RUN_OUTCOME_NO_DECISION, RUN_OUTCOME_SKIPPED, record_run_outcome
 from src.utils.cli_logging import configure_cli_logging
@@ -181,30 +179,66 @@ def entry_window_state(decision_date: pd.Timestamp, now: pd.Timestamp) -> Window
     return WindowState.OPEN
 
 
-def build_entry_orders(
-    picks: pd.DataFrame, decision_date: str, seed_capital: int, placed_at: pd.Timestamp
-) -> list[PaperOrder]:
-    """픽별 정수 주식수로 시장가 등가 진입 주문을 만든다. 0주 종목은 제외한다."""
-    if picks is None or len(picks) == 0:
-        return []
-    orders: list[PaperOrder] = []
+def _entry_picks(picks: pd.DataFrame) -> list[EntryPick]:
+    """결정 픽을 실주문 경로와 같은 지정가(결정 종가 + ORDER_ENTRY_LIMIT_BUFFER_BP)로 가격화한다.
+
+    결정 종가가 없거나 0 이하인 픽, 그리고 지정가를 만들 수 없는 픽(격자 밖 종가 등)은 로그를 남기고 제외한다.
+    제외된 픽은 호출부가 ZERO_QTY 주문 행으로 기록한다.
+    """
+    entry_picks: list[EntryPick] = []
     for _, row in picks.iterrows():
-        sizing = int(row["price"])
-        if sizing <= 0:
-            logger.warning("[DATA] stage=paper_entry status=ZERO_QTY symbol=%s", row["symbol"])
+        raw_close = row.get("close", float("nan"))
+        try:
+            decision_price = int(raw_close) if pd.notna(raw_close) else 0
+        except (TypeError, ValueError):
+            decision_price = 0
+        symbol = str(row["symbol"])
+        if decision_price <= 0:
+            logger.warning("[DATA] stage=paper_entry status=ZERO_QTY reason=no_decision_price symbol=%s", symbol)
             continue
-        qty = size_order_qty(seed_capital, float(row["allocation"]), sizing)
+        try:
+            limit_price = buffered_limit_price(decision_price, settings.ORDER_ENTRY_LIMIT_BUFFER_BP)
+        except ValueError:
+            logger.warning("[DATA] stage=paper_entry status=ZERO_QTY reason=invalid_limit_price symbol=%s", symbol)
+            continue
+        try:
+            pred = float(row.get("pred", float("nan")))
+        except (TypeError, ValueError):
+            pred = float("nan")
+        # 상한가 캡 없음: 단일가 종가는 상한가를 넘지 못해 체결 판정이 같고, 상한 근처 종목만 실주문보다 수량이 작다
+        entry_picks.append(
+            EntryPick(
+                symbol=symbol,
+                allocation=float(row["allocation"]),
+                pred=pred,
+                decision_price=decision_price,
+                limit_price=limit_price,
+            )
+        )
+    return entry_picks
+
+
+def build_entry_orders(
+    picks: list[EntryPick], decision_date: str, seed_capital: int, placed_at: pd.Timestamp
+) -> list[PaperOrder]:
+    """실주문 경로와 같은 size_entry_orders 규칙으로 지정가 진입 주문을 만든다. 0주 종목은 제외한다."""
+    if not picks:
+        return []
+    quantities = size_entry_orders(picks, seed_capital, settings.ORDER_MAX_NOTIONAL_PER_ORDER_KRW)
+    orders: list[PaperOrder] = []
+    for pick in picks:
+        qty = quantities[pick.symbol]
         if qty == 0:
-            logger.warning("[DATA] stage=paper_entry status=ZERO_QTY symbol=%s", row["symbol"])
+            logger.warning("[DATA] stage=paper_entry status=ZERO_QTY symbol=%s", pick.symbol)
             continue
         orders.append(
             PaperOrder(
-                order_id=_entry_order_id(decision_date, row["symbol"]),
+                order_id=_entry_order_id(decision_date, pick.symbol),
                 decision_date=decision_date,
-                symbol=str(row["symbol"]),
+                symbol=pick.symbol,
                 side="buy",
                 qty=qty,
-                limit_price=None,
+                limit_price=pick.limit_price,
                 placed_at=placed_at,
                 reason="entry",
             )
@@ -542,20 +576,8 @@ async def _run_entry(
             ledger.record_no_decision(date_str, reason="no_persisted_decision")
             return 0
         snap = fetch_archive_snapshot(date_str)
-        picks = picks.copy()
-        buffer_bp = float(settings.PAPER_ENTRY_SIZING_BUFFER_BP)
-        sizing_prices: list[int] = []
-        for _, sizing_row in picks.iterrows():
-            raw_close = sizing_row.get("close", float("nan"))
-            try:
-                decision_price = int(raw_close) if pd.notna(raw_close) else 0
-            except (TypeError, ValueError):
-                decision_price = 0
-            if decision_price <= 0:
-                sizing_prices.append(0)
-            else:
-                sizing_prices.append(sizing_price(decision_price, buffer_bp))
-        picks["price"] = sizing_prices
+        entry_picks = _entry_picks(picks)
+        limit_by_symbol = {pick.symbol: pick.limit_price for pick in entry_picks}
         auction_close = _placed_at(date_str, DECISION_WINDOW_END_HHMMSS)
         missed_auction = False
         if "decided_at" in picks.columns:
@@ -574,9 +596,9 @@ async def _run_entry(
             missed_auction = True
         placed_at = _placed_at(date_str, PAPER_ENTRY_HHMMSS)
         cash = int(build_nav_snapshot(ledger.load_effective_fills(), settings.PAPER_SEED_CAPITAL, date_str).iloc[0]["cash"])
-        capital = investable_capital(cash, settings.PAPER_SEED_CAPITAL)
+        capital = min(settings.PAPER_SEED_CAPITAL, cash)
         if missed_auction:
-            missed_orders = build_entry_orders(picks, date_str, seed_capital=capital, placed_at=placed_at)
+            missed_orders = build_entry_orders(entry_picks, date_str, seed_capital=capital, placed_at=placed_at)
             missed_rows: list[dict[str, Any]] = [
                 order_record(o, ORDER_STATUS_MISSED_AUCTION) for o in missed_orders
             ]
@@ -599,19 +621,12 @@ async def _run_entry(
                     reason=session_gate or "decided_after_auction_close",
                 )
             return 0
-        orders = build_entry_orders(
-            picks, date_str, seed_capital=capital, placed_at=placed_at
-        )
+        orders = build_entry_orders(entry_picks, date_str, seed_capital=capital, placed_at=placed_at)
         order_rows: list[dict[str, Any]] = []
         order_symbols = {o.symbol for o in orders}
         for _, pick_row in picks.iterrows():
             sym = str(pick_row["symbol"])
             if sym not in order_symbols:
-                if int(pick_row["price"]) == 0:
-                    logger.warning(
-                        "[DATA] stage=paper_entry status=ZERO_QTY reason=no_decision_price symbol=%s",
-                        sym,
-                    )
                 order_rows.append(
                     order_record(
                         _zero_qty_entry_order(date_str, sym, placed_at),
@@ -636,6 +651,7 @@ async def _run_entry(
         fills: list[dict[str, Any]] = []
         remaining_cash = cash
         n_insufficient = 0
+        n_unfilled = 0
         for order in ranked_orders:
             row = by_code.get(order.symbol)
             if row is None:
@@ -646,6 +662,11 @@ async def _run_entry(
             if fill is None:
                 logger.warning("[DATA] stage=paper_entry symbol=%s status=UNCONFIRMED", order.symbol)
                 order_rows.append(order_record(order, ORDER_STATUS_UNCONFIRMED))
+                continue
+            if fill.fill_price > limit_by_symbol[order.symbol]:
+                logger.warning("[DATA] stage=paper_entry symbol=%s status=UNFILLED", order.symbol)
+                order_rows.append(order_record(order, ORDER_STATUS_UNFILLED))
+                n_unfilled += 1
                 continue
             notional = fill.fill_price * fill.qty
             fill_cost = notional + side_fee_krw(notional)
@@ -658,11 +679,12 @@ async def _run_entry(
             fills.append(_fill_row(fill, order))
             order_rows.append(order_record(order, ORDER_STATUS_FILLED))
         logger.info(
-            "[PORTFOLIO] stage=paper_entry_sizing date=%s n_orders=%d sizing_buffer_bp=%s n_insufficient=%d",
+            "[PORTFOLIO] stage=paper_entry_sizing date=%s n_orders=%d limit_buffer_bp=%s n_insufficient=%d n_unfilled=%d",
             date_str,
             len(orders),
-            buffer_bp,
+            settings.ORDER_ENTRY_LIMIT_BUFFER_BP,
             n_insufficient,
+            n_unfilled,
         )
         if fills:
             ledger.record(fills, kind="fills")

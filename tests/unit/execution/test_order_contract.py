@@ -12,6 +12,7 @@ from src.execution.order_contract import (
     OrderSide,
     OrderType,
     SubmitVerdict,
+    buffered_limit_price,
     classify_order_response,
     entry_intent_id,
     entry_limit_price,
@@ -143,6 +144,33 @@ def test_zero_buffer_returns_decision_price() -> None:
 def test_upper_limit_below_decision_is_corrupt() -> None:
     with pytest.raises(ValueError, match="upper_limit_price"):
         entry_limit_price(263_000, 300.0, 262_000)
+
+
+def test_buffered_limit_price_is_tick_aligned_and_never_below_decision() -> None:
+    assert buffered_limit_price(10_000, 300.0) == 10_300
+    assert buffered_limit_price(263_000, 300.0) == 270_500
+    assert buffered_limit_price(270_500, 0.0) == 270_500
+    for decision in (1_000, 10_000, 199_900, 263_000, 999_000):
+        assert buffered_limit_price(decision, 300.0) >= decision
+
+
+def test_buffered_limit_price_is_not_capped_by_upper_band() -> None:
+    # Paper sizing has no broker price-band read, so the limit may exceed the band
+    assert buffered_limit_price(340_000, 300.0) > 349_000
+
+
+@pytest.mark.parametrize(
+    ("decision", "buffer_bp", "match"),
+    [
+        (0, 300.0, "decision_price must be positive"),
+        (-1, 300.0, "decision_price must be positive"),
+        (10_000, -1.0, "buffer_bp must be finite non-negative"),
+        (10_000, float("nan"), "buffer_bp must be finite non-negative"),
+    ],
+)
+def test_buffered_limit_price_rejects_invalid_inputs(decision: int, buffer_bp: float, match: str) -> None:
+    with pytest.raises(ValueError, match=match):
+        buffered_limit_price(decision, buffer_bp)
 
 
 def _picks() -> list[EntryPick]:

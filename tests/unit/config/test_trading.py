@@ -11,7 +11,7 @@ def test_trading_settings_defaults() -> None:
     assert settings.API_SEMAPHORE_LIMIT == 8
     assert not hasattr(settings, "API_SLEEP_INTERVAL")
     assert settings.PAPER_SEED_CAPITAL == 10_000_000
-    assert settings.PAPER_ENTRY_SIZING_BUFFER_BP == 0.0
+    assert "PAPER_ENTRY_SIZING_BUFFER_BP" not in TradingSettings.model_fields
 
 
 def test_settings_history_paths_follow_data_dir(tmp_path) -> None:

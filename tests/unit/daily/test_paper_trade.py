@@ -25,32 +25,79 @@ def _standard_session(monkeypatch) -> None:
     monkeypatch.setattr(paper_trade, "resolve_session_day", _resolve)
 
 
-def test_build_entry_orders_sizes_and_skips_zero_qty() -> None:
+def test_build_entry_orders_sizes_and_skips_zero_qty(monkeypatch) -> None:
     import pandas as pd
 
-    from src.daily.paper_trade import build_entry_orders
+    from src.daily import paper_trade
+    from src.daily.paper_trade import _entry_picks, build_entry_orders
+    from src.execution.order_contract import size_entry_orders
+
+    monkeypatch.setattr(paper_trade.settings, "ORDER_ENTRY_LIMIT_BUFFER_BP", 300.0)
+    monkeypatch.setattr(paper_trade.settings, "ORDER_MAX_NOTIONAL_PER_ORDER_KRW", 5_000_000)
 
     # Given: 3픽 등가중, 마지막 종목은 시드 배분으로 0주가 되는 초고가주
     picks = pd.DataFrame(
         {
             "symbol": ["005930", "000660", "999999"],
             "allocation": [1 / 3, 1 / 3, 1 / 3],
-            "price": [70_000, 200_000, 9_000_000],
+            "close": [70_000, 200_000, 9_000_000],
+            "pred": [0.3, 0.2, 0.1],
         }
     )
     placed = pd.Timestamp("2026-09-10 15:19:00", tz="Asia/Seoul")
+    entry_picks = _entry_picks(picks)
 
     # When
-    orders = build_entry_orders(picks, "2026-09-10", seed_capital=1_000_000, placed_at=placed)
+    orders = build_entry_orders(entry_picks, "2026-09-10", seed_capital=1_000_000, placed_at=placed)
 
-    # Then: 0주 종목은 주문이 생성되지 않는다
-    symbols = [o.symbol for o in orders]
-    assert "999999" not in symbols
-    assert set(symbols) == {"005930", "000660"}
-    assert all(o.side == "buy" and o.qty > 0 and o.limit_price is None for o in orders)
+    # Then: 수량은 실주문 경로 규칙(size_entry_orders)과 같고, 0주 종목은 주문이 없다
+    assert size_entry_orders(entry_picks, 1_000_000, 5_000_000) == {"005930": 4, "000660": 1, "999999": 0}
+    assert {o.symbol: o.qty for o in orders} == {"005930": 4, "000660": 1}
+    assert {o.symbol: o.limit_price for o in orders} == {"005930": 72_100, "000660": 206_000}
+    assert all(o.side == "buy" for o in orders)
 
     # And: 빈 픽은 빈 주문
-    assert build_entry_orders(picks.iloc[0:0], "2026-09-10", 1_000_000, placed) == []
+    assert build_entry_orders([], "2026-09-10", 1_000_000, placed) == []
+
+
+def test_entry_orders_fit_cash_when_every_close_is_within_limit(monkeypatch) -> None:
+    import pandas as pd
+
+    from src.daily import paper_trade
+    from src.daily.paper_trade import _entry_picks, build_entry_orders
+    from src.execution.paper_broker import side_fee_krw
+
+    monkeypatch.setattr(paper_trade.settings, "ORDER_ENTRY_LIMIT_BUFFER_BP", 300.0)
+    monkeypatch.setattr(paper_trade.settings, "ORDER_MAX_NOTIONAL_PER_ORDER_KRW", 5_000_000)
+
+    # Given: 결정가 16,500/19,500/10,000, 확정 종가는 +1.0%/+0.9%/+0.5% (지정가 이내)
+    picks = pd.DataFrame(
+        {
+            "symbol": ["AAA111", "BBB222", "CCC333"],
+            "allocation": [1.0 / 3.0] * 3,
+            "close": [16_500, 19_500, 10_000],
+            "pred": [0.9, 0.5, 0.1],
+        }
+    )
+    closes = {"AAA111": 16_665, "BBB222": 19_675, "CCC333": 10_050}
+    entry_picks = _entry_picks(picks)
+    limits = {p.symbol: p.limit_price for p in entry_picks}
+    pred = {p.symbol: p.pred for p in entry_picks}
+    assert all(closes[sym] <= limits[sym] for sym in closes)
+    placed = pd.Timestamp("2026-12-11 15:19:00", tz="Asia/Seoul")
+
+    # When / Then: 어떤 현금 수준에서도 가격+수수료 체결 비용은 현금을 넘지 않는다
+    for cash in [*range(1_000_000, 10_000_001, 250_000), 2_515_982]:
+        orders = build_entry_orders(entry_picks, "2026-12-11", seed_capital=cash, placed_at=placed)
+        remaining = cash
+        for order in sorted(orders, key=lambda o: (-pred[o.symbol], o.symbol)):
+            notional = closes[order.symbol] * order.qty
+            cost = notional + side_fee_krw(notional)
+            assert cost <= remaining, (cash, order.symbol)
+            remaining -= cost
+
+    # And: 시드 전액이면 3픽 모두 주문이 생성된다
+    assert len(build_entry_orders(entry_picks, "2026-12-11", 10_000_000, placed)) == 3
 
 
 def test_run_paper_session_records_no_decision_when_sleeve_empty(tmp_path, monkeypatch) -> None:
@@ -341,11 +388,11 @@ def test_run_paper_session_entry_records_terminal_order_status_per_pick(tmp_path
     assert int(orders.loc[orders["symbol"] == "999999", "qty"].iloc[0]) == 0
     assert set(orders["order_id"]) == {f"2026-09-10:{s}:entry" for s in status}
 
-    # And: NAV는 진입 체결을 반영(35주 x 70,500 + 수수료 89원)
+    # And: NAV는 진입 체결을 반영(34주 x 70,500 + 수수료 87원)
     nav = pd.read_parquet(tmp_path / "nav.parquet")
     assert len(nav) == 1
     assert nav.iloc[0]["as_of_date"] == "2026-09-10"
-    assert int(nav.iloc[0]["cash"]) == 7_532_411
+    assert int(nav.iloc[0]["cash"]) == 7_602_913
     assert int(nav.iloc[0]["n_open_positions"]) == 1
     trades = pd.read_parquet(tmp_path / "trades.parquet")
     assert trades.empty
@@ -391,13 +438,13 @@ def test_run_paper_session_entry_sizes_from_available_cash(tmp_path, monkeypatch
         )
     )
 
-    # Then: 시드(141주)가 아니라 가용현금 999,673원 기준 14주만 진입하고 현금은 음수가 되지 않는다
+    # Then: 시드가 아니라 가용현금 999,673원 기준, 지정가 72,100원으로 13주만 진입하고 현금은 음수가 되지 않는다
     assert n == 1
     fills = pd.read_parquet(tmp_path / "fills.parquet")
     buy = fills[fills["order_id"] == "2026-09-10:005930:entry"].iloc[0]
-    assert int(buy["qty"]) == 14
+    assert int(buy["qty"]) == 13
     nav = pd.read_parquet(tmp_path / "nav.parquet")
-    assert int(nav.iloc[0]["cash"]) == 12_638
+    assert int(nav.iloc[0]["cash"]) == 83_140
     assert int(nav.iloc[0]["cash"]) >= 0
     assert int(nav.iloc[0]["n_open_positions"]) == 2
 
@@ -445,7 +492,7 @@ def test_run_paper_session_entry_second_trigger_same_day_is_a_noop(tmp_path, mon
     fills = pd.read_parquet(tmp_path / "fills.parquet")
     buy = fills[fills["order_id"] == "2026-09-10:005930:entry"]
     assert len(buy) == 1
-    assert int(buy.iloc[0]["qty"]) == 141  # 시드 전액(10,000,000/70,500) 기준 최초 사이징, 재축소되지 않음
+    assert int(buy.iloc[0]["qty"]) == 68  # 지정가 72,600원 기준 최초 사이징(주문당 한도 5,000,000원), 재축소되지 않음
 
 
 def test_build_exit_orders_emits_market_open_exit_orders() -> None:
@@ -1144,11 +1191,11 @@ def test_run_paper_session_entry_sizes_from_effective_cash(tmp_path, monkeypatch
         )
     )
 
-    # Then: void 복원 현금(10,000,000 - 700,025 = 9,299,975) 기준 46주 진입
+    # Then: void 복원 현금(10,000,000 - 700,025 = 9,299,975) 기준, 지정가 206,000원 x 주문당 한도 5,000,000원으로 24주 진입
     assert n == 1
     fills = pd.read_parquet(tmp_path / "fills.parquet")
     new_buy = fills[fills["order_id"] == "2026-09-11:000660:entry"].iloc[0]
-    assert int(new_buy["qty"]) == 46
+    assert int(new_buy["qty"]) == 24
 
 
 def test_run_paper_session_exit_rereads_open_lots_inside_lock(tmp_path, monkeypatch) -> None:
@@ -1860,52 +1907,8 @@ def test_run_paper_session_entry_sizes_quantity_from_decision_price(tmp_path, mo
     from src.daily import paper_trade
     from src.execution.paper_broker import PaperLedger
 
-    # Given: 결정가 10000원, 확정 종가 11000원 — 실계좌는 결정 전에 수량을 확정해야 한다
+    # Given: 결정가 10000원, 확정 종가 10100원(지정가 10300원 이내) — 실계좌는 결정 전에 수량을 확정해야 한다
     monkeypatch.setattr(paper_trade.settings, "PAPER_SEED_CAPITAL", 10_000_000)
-    monkeypatch.setattr(
-        paper_trade, "load_topk_decision",
-        lambda _d: pd.DataFrame({
-            "symbol": ["005930"], "allocation": [1.0 / 3.0], "close": [10000],
-            "pred": [0.5],
-            "decided_at": [pd.Timestamp("2026-09-25 15:23:02", tz="Asia/Seoul")],
-        }),
-    )
-    monkeypatch.setattr(
-        paper_trade, "fetch_archive_snapshot",
-        lambda _d: pd.DataFrame({
-            "종목코드": ["005930"], "종가": [11000], "종가_확정": [True],
-            "execution_timestamp": [pd.Timestamp("2026-09-25 15:30:20", tz="Asia/Seoul")],
-        }),
-    )
-    ledger = PaperLedger(root=tmp_path)
-
-    # When
-    n = asyncio.run(
-        paper_trade.run_paper_session(
-            pd.Timestamp("2026-09-25"), phase="entry", ledger=ledger, session=None,
-            now_fn=lambda: pd.Timestamp("2026-09-25 15:34:00", tz="Asia/Seoul"),
-        )
-    )
-
-    # Then: 수량은 결정가 기준 floor(3,333,212/10000)=333, 체결가는 확정 종가 11000
-    assert n == 1
-    fills = pd.read_parquet(tmp_path / "fills.parquet")
-    assert int(fills.iloc[0]["qty"]) == 333
-    assert int(fills.iloc[0]["fill_price"]) == 11000
-
-
-def test_run_paper_session_entry_sizing_buffer_shrinks_quantity(tmp_path, monkeypatch) -> None:
-    import asyncio
-
-    import pandas as pd
-
-    from src.daily import paper_trade
-    from src.execution.paper_broker import PaperLedger, sizing_price
-
-    # Given: 100bp 버퍼 — 사이징가 10100원
-    assert sizing_price(10000, 100.0) == 10100
-    monkeypatch.setattr(paper_trade.settings, "PAPER_SEED_CAPITAL", 10_000_000)
-    monkeypatch.setattr(paper_trade.settings, "PAPER_ENTRY_SIZING_BUFFER_BP", 100.0)
     monkeypatch.setattr(
         paper_trade, "load_topk_decision",
         lambda _d: pd.DataFrame({
@@ -1931,10 +1934,56 @@ def test_run_paper_session_entry_sizing_buffer_shrinks_quantity(tmp_path, monkey
         )
     )
 
-    # Then: floor(3,333,212/10100)=330주 — 버퍼 없이 333주보다 결정적으로 적다
+    # Then: 수량은 지정가 10300원 기준 floor(3,333,333/10300)=323, 체결가는 확정 종가 10100
     assert n == 1
     fills = pd.read_parquet(tmp_path / "fills.parquet")
-    assert int(fills.iloc[0]["qty"]) == 330
+    assert int(fills.iloc[0]["qty"]) == 323
+    assert int(fills.iloc[0]["fill_price"]) == 10100
+
+
+def test_run_paper_session_entry_close_above_limit_is_unfilled(tmp_path, monkeypatch) -> None:
+    import asyncio
+
+    import pandas as pd
+
+    from src.daily import paper_trade
+    from src.execution.paper_broker import PaperLedger
+
+    # Given: 결정가 10000원의 지정가는 10300원(300bp). 확정 종가 10500원은 지정가를 넘어 체결되지 않는다
+    monkeypatch.setattr(paper_trade.settings, "PAPER_SEED_CAPITAL", 10_000_000)
+    monkeypatch.setattr(paper_trade.settings, "ORDER_ENTRY_LIMIT_BUFFER_BP", 300.0)
+    monkeypatch.setattr(
+        paper_trade, "load_topk_decision",
+        lambda _d: pd.DataFrame({
+            "symbol": ["005930"], "allocation": [1.0 / 3.0], "close": [10000],
+            "pred": [0.5],
+            "decided_at": [pd.Timestamp("2026-09-25 15:23:02", tz="Asia/Seoul")],
+        }),
+    )
+    monkeypatch.setattr(
+        paper_trade, "fetch_archive_snapshot",
+        lambda _d: pd.DataFrame({
+            "종목코드": ["005930"], "종가": [10500], "종가_확정": [True],
+            "execution_timestamp": [pd.Timestamp("2026-09-25 15:30:20", tz="Asia/Seoul")],
+        }),
+    )
+    ledger = PaperLedger(root=tmp_path)
+
+    # When
+    n = asyncio.run(
+        paper_trade.run_paper_session(
+            pd.Timestamp("2026-09-25"), phase="entry", ledger=ledger, session=None,
+            now_fn=lambda: pd.Timestamp("2026-09-25 15:34:00", tz="Asia/Seoul"),
+        )
+    )
+
+    # Then: 체결 없이 UNFILLED로 기록되고, 주문 수량은 지정가 기준 floor(3,333,333/10300)=323
+    assert n == 0
+    assert not (tmp_path / "fills.parquet").exists()
+    orders = pd.read_parquet(tmp_path / "orders.parquet")
+    assert orders["status"].tolist() == ["UNFILLED"]
+    assert int(orders.iloc[0]["qty"]) == 323
+    assert int(orders.iloc[0]["limit_price"]) == 10300
 
 
 def test_run_paper_session_entry_decided_after_auction_close_is_never_filled(tmp_path, monkeypatch) -> None:
@@ -2019,7 +2068,7 @@ def test_run_paper_session_entry_missing_decided_at_fails_closed(tmp_path, monke
     assert outcomes == [(("NO_DECISION",), {"run_date": "2026-09-25", "reason": "decided_after_auction_close"})]
 
 
-def test_run_paper_session_entry_cash_guard_leaves_unfundable_lot_open(tmp_path, monkeypatch) -> None:
+def test_run_paper_session_entry_close_above_limit_is_unfilled_and_keeps_later_picks(tmp_path, monkeypatch) -> None:
     import asyncio
 
     import pandas as pd
@@ -2027,8 +2076,9 @@ def test_run_paper_session_entry_cash_guard_leaves_unfundable_lot_open(tmp_path,
     from src.daily import paper_trade
     from src.execution.paper_broker import PaperLedger
 
-    # Given: 결정가 기준 딱 3개 로트분의 현금, 최상위 픽의 확정 종가는 5% 상승
+    # Given: 3개 로트분의 현금, 최상위 픽의 확정 종가 10500원은 지정가 10300원을 넘는다
     monkeypatch.setattr(paper_trade.settings, "PAPER_SEED_CAPITAL", 10_000_000)
+    monkeypatch.setattr(paper_trade.settings, "ORDER_ENTRY_LIMIT_BUFFER_BP", 300.0)
     monkeypatch.setattr(
         paper_trade, "load_topk_decision",
         lambda _d: pd.DataFrame({
@@ -2058,15 +2108,62 @@ def test_run_paper_session_entry_cash_guard_leaves_unfundable_lot_open(tmp_path,
         )
     )
 
-    # Then: 최하위 로트는 자금 부족으로 미체결, NAV 현금은 음수가 아니다
+    # Then: 최상위 픽은 UNFILLED, 나머지 두 픽은 체결되고 현금은 체결분만 차감된다(INSUFFICIENT_CASH 없음)
     assert n == 2
     orders = pd.read_parquet(tmp_path / "orders.parquet").set_index("symbol")
-    assert orders.loc["AAA111", "status"] == "FILLED"
+    assert orders.loc["AAA111", "status"] == "UNFILLED"
     assert orders.loc["BBB222", "status"] == "FILLED"
-    assert orders.loc["CCC333", "status"] == "INSUFFICIENT_CASH"
+    assert orders.loc["CCC333", "status"] == "FILLED"
     nav = pd.read_parquet(tmp_path / "nav.parquet")
-    assert int(nav.iloc[0]["cash"]) == 3_173_252
+    assert int(nav.iloc[0]["cash"]) == 3_539_766
     assert int(nav.iloc[0]["cash"]) >= 0
+
+
+def test_run_paper_session_entry_off_grid_close_records_zero_qty_without_raising(tmp_path, monkeypatch, caplog) -> None:
+    import asyncio
+    import logging
+
+    import pandas as pd
+
+    from src.daily import paper_trade
+    from src.execution.paper_broker import PaperLedger
+
+    # Given: 결정가 10001원은 호가 격자 밖이라 버퍼 0bp 지정가를 만들 수 없다(실주문 경로는 해당 픽을 건너뛴다)
+    monkeypatch.setattr(paper_trade.settings, "PAPER_SEED_CAPITAL", 10_000_000)
+    monkeypatch.setattr(paper_trade.settings, "ORDER_ENTRY_LIMIT_BUFFER_BP", 0.0)
+    monkeypatch.setattr(
+        paper_trade, "load_topk_decision",
+        lambda _d: pd.DataFrame({
+            "symbol": ["005930", "000660"], "allocation": [0.5, 0.5], "close": [10_001, 200_000],
+            "pred": [0.5, 0.4],
+            "decided_at": [pd.Timestamp("2026-09-25 15:23:02", tz="Asia/Seoul")] * 2,
+        }),
+    )
+    monkeypatch.setattr(
+        paper_trade, "fetch_archive_snapshot",
+        lambda _d: pd.DataFrame({
+            "종목코드": ["000660"], "종가": [200_000], "종가_확정": [True],
+            "execution_timestamp": [pd.Timestamp("2026-09-25 15:30:20", tz="Asia/Seoul")],
+        }),
+    )
+    ledger = PaperLedger(root=tmp_path)
+
+    # When
+    with caplog.at_level(logging.WARNING):
+        n = asyncio.run(
+            paper_trade.run_paper_session(
+                pd.Timestamp("2026-09-25"), phase="entry", ledger=ledger, session=None,
+                now_fn=lambda: pd.Timestamp("2026-09-25 15:34:00", tz="Asia/Seoul"),
+            )
+        )
+
+    # Then: 예외 없이 격자 밖 픽만 ZERO_QTY로 남고, 나머지 픽은 정상 처리된다
+    assert n == 1
+    orders = pd.read_parquet(tmp_path / "orders.parquet").set_index("symbol")
+    assert orders.loc["005930", "status"] == "ZERO_QTY"
+    assert int(orders.loc["005930", "qty"]) == 0
+    assert orders.loc["000660", "status"] == "FILLED"
+    assert "reason=invalid_limit_price" in caplog.text
 
 
 def test_run_paper_session_entry_missing_decision_price_records_zero_qty(tmp_path, monkeypatch, caplog) -> None:

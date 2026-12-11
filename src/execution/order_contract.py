@@ -28,6 +28,7 @@ __all__ = [
     "PriceLimits",
     "SubmitResult",
     "SubmitVerdict",
+    "buffered_limit_price",
     "classify_order_response",
     "entry_intent_id",
     "entry_limit_price",
@@ -225,25 +226,30 @@ def classify_order_response(http_status: int, body: object) -> SubmitVerdict:
         return SubmitVerdict.AMBIGUOUS
 
 
-def entry_limit_price(decision_price: int, buffer_bp: float, upper_limit_price: int) -> int:
-    """Return the tick-aligned buy limit capped at the upper price band."""
+def buffered_limit_price(decision_price: int, buffer_bp: float) -> int:
+    """Return the tick-aligned buy limit = decision_price raised by buffer_bp, floored to the tick grid."""
     if type(decision_price) is not int or decision_price <= 0:
         raise ValueError(f"decision_price must be positive, got {decision_price}")
     if not math.isfinite(buffer_bp) or buffer_bp < 0:
         raise ValueError(f"buffer_bp must be finite non-negative, got {buffer_bp}")
-    if type(upper_limit_price) is not int or upper_limit_price <= 0:
-        raise ValueError(f"upper_limit_price must be positive, got {upper_limit_price}")
-    if upper_limit_price < decision_price:
-        raise ValueError("upper_limit_price must not be below decision_price")
     raw = Decimal(decision_price) * (1 + Decimal(str(buffer_bp)) / 10_000)
     if not math.isfinite(float(raw)):
         raise ValueError("buffered decision_price must be finite")
     tick = int(krx_tick_size(np.array([float(raw)], dtype=np.float64))[0])
-    floored = math.floor(raw / tick) * tick
-    result = min(floored, upper_limit_price)
+    result = math.floor(raw / tick) * tick
     if result < decision_price:
         raise ValueError("decision_price is inconsistent with the tick grid")
     return result
+
+
+def entry_limit_price(decision_price: int, buffer_bp: float, upper_limit_price: int) -> int:
+    """Return the tick-aligned buy limit capped at the upper price band."""
+    buffered = buffered_limit_price(decision_price, buffer_bp)
+    if type(upper_limit_price) is not int or upper_limit_price <= 0:
+        raise ValueError(f"upper_limit_price must be positive, got {upper_limit_price}")
+    if upper_limit_price < decision_price:
+        raise ValueError("upper_limit_price must not be below decision_price")
+    return min(buffered, upper_limit_price)
 
 
 def size_entry_orders(

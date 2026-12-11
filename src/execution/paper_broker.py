@@ -159,57 +159,6 @@ class PaperFill:
     trigger: str
 
 
-def size_order_qty(seed_capital: int, allocation: float, price: int) -> int:
-    """정수 주식수 = floor(seed_capital * allocation / price).
-
-    KRX는 소수점 주식이 없으므로 내림한다. 산출이 0주가 되면 0을 반환하고
-    호출부가 미체결로 기록한다.
-    """
-    if price <= 0:
-        raise ValueError(f"price must be positive, got {price}")
-    if allocation <= 0:
-        raise ValueError(f"allocation must be positive, got {allocation}")
-    return math.floor(seed_capital * allocation / price)
-
-
-def investable_capital(cash: int, seed_capital: int) -> int:
-    """Compute capital available for entry sizing from available cash.
-
-    Args:
-        cash: Available cash in KRW from the latest NAV snapshot.
-        seed_capital: Strategy seed capital in KRW used as a sizing cap.
-
-    Returns:
-        Investable capital in KRW reserved for buy fees and capped at seed.
-    """
-    # 매수 수수료까지 현금 안에서 치르도록 편도 수수료분을 남기고, 누적 수익이 있어도 사이징은 시드 기준으로 고정한다
-    return max(0, min(int(seed_capital), math.floor(int(cash) / (1.0 + PAPER_BROKERAGE_SIDE_BP / 10_000))))
-
-
-def sizing_price(decision_price: int, buffer_bp: float) -> int:
-    """Price used to fix an entry quantity before the closing auction.
-
-    A live market-on-close order must carry its quantity before 15:30, so the
-    only admissible price is the one observed at decision time, optionally
-    inflated by a configured buffer so that a higher close still settles in cash.
-
-    Args:
-        decision_price: Decision-time snapshot close in KRW (> 0).
-        buffer_bp: Non-negative buffer in basis points.
-
-    Returns:
-        ceil(decision_price * (1 + buffer_bp / 10_000)) in KRW.
-
-    Raises:
-        ValueError: decision_price <= 0 or buffer_bp < 0.
-    """
-    if decision_price <= 0:
-        raise ValueError(f"decision_price must be positive, got {decision_price}")
-    if buffer_bp < 0:
-        raise ValueError(f"buffer_bp must be non-negative, got {buffer_bp}")
-    return math.ceil(decision_price * (1.0 + buffer_bp / 10_000))
-
-
 def decide_fill(order: PaperOrder, print_price: int, print_ts: pd.Timestamp) -> PaperFill | None:
     """실체결 프린트만을 오라클로 체결 여부를 판정한다.
 
