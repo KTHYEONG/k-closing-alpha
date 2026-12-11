@@ -50,7 +50,8 @@ from src.data.capture_store import resolve_capture_root as _capture_root
 from src.data.io_utils import store_write_lock
 from src.data.panel_integrity import heal_price_history_panel
 from src.data.parquet_codec import write_price_history_parquet
-from src.data.price_rows import KRX_ROW_COLUMNS, MIN_DAILY_ROW_RATIO
+from src.data.price_rows import KRX_ROW_COLUMNS as KRX_ROW_COLUMNS
+from src.data.price_rows import MIN_DAILY_ROW_RATIO as MIN_DAILY_ROW_RATIO
 from src.data.session_calendar import SessionDay, SessionKind, resolve_session_day
 from src.ml.topk_history_features import resolve_prev_trading_day
 from src.strategy.contract import derive_chg_ratio
