@@ -1,0 +1,13 @@
+[Unit]
+Description=KCA post-close broker daily panel (shadow, no orders)
+OnFailure=kca-alert@%n.service
+
+[Service]
+Type=oneshot
+WorkingDirectory=%h/k-closing-alpha
+EnvironmentFile=%h/quant-secrets/k-closing-alpha.env
+Environment=TZ=Asia/Seoul
+Environment=KIS_DATA_ROLE=batch
+TimeoutStartSec=8min
+ExecStart=%h/.local/lib/kca/kca-run broker-panel --admission standard -- uv run python -m src.daily.broker_panel
+ExecStopPost=-/usr/bin/docker rm -f kca-broker-panel

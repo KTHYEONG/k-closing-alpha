@@ -35,6 +35,7 @@ from src.backfill.altdata.krx_api import (
     fetch_krx_openapi_day_strict,
 )
 from src.config.market_session import MAX_PREV_TRADING_DAY_LOOKBACK, PRICE_INGEST_STALE_ALERT_FROM_HHMMSS
+from src.daily.broker_panel import compare_with_krx
 from src.data.capture_contracts import (
     BrokerPayload,
     CaptureContext,
@@ -1270,6 +1271,13 @@ async def run_price_ingest(
                         pd.Timestamp(anchor).normalize().date(), run_id, "price-adjusted", symbol="adjusted"
                     ),
                 )
+    for d, rows in sorted(fetched.items()):
+        try:
+            compare_with_krx(d.date(), rows)
+        except (OSError, ValueError, KeyError, TypeError, ArithmeticError) as exc:
+            logger.warning(
+                "[DATA] stage=broker_panel_compare status=FAILED date=%s error=%s", d.date(), type(exc).__name__
+            )
     report = IngestReport(
         ingested_dates=[d.strftime("%Y-%m-%d") for d in sorted(fetched)],
         n_new_rows=len(new_rows),

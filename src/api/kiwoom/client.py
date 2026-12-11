@@ -6,7 +6,7 @@ import asyncio
 import logging
 import math
 import re
-from collections.abc import Callable, Collection
+from collections.abc import Callable, Collection, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, ClassVar, Final, Literal
@@ -41,6 +41,9 @@ logger = logging.getLogger(__name__)
 # 탐지해 요청을 차단한다(HTML "Request Blocked" 400). IP 등록 여부와 무관하게 UA만으로
 # 통과 여부가 갈리므로, 브라우저/CLI 도구처럼 보이는 값으로 고정한다.
 _KIWOOM_USER_AGENT = "curl/8.5.0"
+
+# ka10095 returned 50 codes per call in 0.04-0.08 s with return_code 0 (12-10 P0 measurement).
+KIWOOM_STOCK_INFO_BATCH_MAX: Final[int] = 50
 
 KIWOOM_AUTH_EXPIRED_MSG_CODE: str = next(iter(AUTH_REJECTION_CODES["kiwoom"]))
 
@@ -1248,6 +1251,33 @@ class KiwoomApiClient(SharedTokenClientMixin):
             {"dt": base_ymd, "stk_cd": code, "amt_qty_tp": "1", "trde_tp": "0", "unit_tp": "1000"},
         )
         return data
+
+    async def get_stock_info_batch(self, session: aiohttp.ClientSession, codes: Sequence[str]) -> list[dict[str, Any]]:
+        """Return the ka10095 stock-info rows for up to one batch of codes, in vendor order.
+
+        Args:
+            session: Open aiohttp session.
+            codes: Six-character stock codes, sent joined by ``|`` as stk_cd.
+
+        Returns:
+            The ``atn_stk_infr`` rows, unchanged. Continuation pages are not requested.
+
+        Raises:
+            ValueError: The batch is empty or larger than KIWOOM_STOCK_INFO_BATCH_MAX.
+            RuntimeError: The vendor returned a non-zero return_code; the message names the code only.
+            aiohttp.ClientError: Transport failure or non-JSON reply.
+        """
+        if not 1 <= len(codes) <= KIWOOM_STOCK_INFO_BATCH_MAX:
+            raise ValueError(f"ka10095 batch size must be 1..{KIWOOM_STOCK_INFO_BATCH_MAX}, got {len(codes)}")
+        data, _headers = await self._post_tr(
+            session,
+            "ka10095",
+            "/api/dostk/stkinfo",
+            {"stk_cd": "|".join(codes)},
+        )
+        if data.get("return_code") != 0:
+            raise RuntimeError(f"Kiwoom ka10095 failed: return_code={data.get('return_code')}")
+        return list(data.get("atn_stk_infr") or [])
 
     async def get_program_trend_intraday(
         self,

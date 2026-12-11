@@ -2866,3 +2866,41 @@ def test_kiwoom_peer_rotated_token_adopted() -> None:
     asyncio.run(client._post_tr(session, "ka10079", "/api/dostk/chart", {}))
     assert session.token_calls == 0
     assert [c["auth"] for c in session.tr_calls] == ["Bearer old-tok", "Bearer peer-tok"]
+
+
+def test_ka10095_joins_codes_with_pipe_and_returns_rows_unchanged() -> None:
+    client = KiwoomApiClient(app_key="k", secret_key="s")
+    calls: list[tuple[str, str, dict[str, Any]]] = []
+    rows = [{"stk_cd": "a", "base_pric": "100"}, {"stk_cd": "b", "base_pric": "-200"}, {"stk_cd": "c"}]
+
+    async def fake(session: Any, api_id: str, path: str, body: dict[str, Any], **_: Any) -> tuple[dict, dict]:
+        calls.append((api_id, path, body))
+        return {"return_code": 0, "atn_stk_infr": rows}, {}
+
+    client._post_tr = fake  # type: ignore[method-assign]
+    result = asyncio.run(client.get_stock_info_batch(object(), ["a", "b", "c"]))
+    assert calls == [("ka10095", "/api/dostk/stkinfo", {"stk_cd": "a|b|c"})]
+    assert result == rows
+
+
+def test_ka10095_rejects_oversize_batch_without_call() -> None:
+    client = KiwoomApiClient(app_key="k", secret_key="s")
+
+    async def fake(*_: Any, **__: Any) -> tuple[dict, dict]:
+        raise AssertionError("no vendor call expected")
+
+    client._post_tr = fake  # type: ignore[method-assign]
+    with pytest.raises(ValueError, match="batch size"):
+        asyncio.run(client.get_stock_info_batch(object(), [f"{i:06d}" for i in range(51)]))
+
+
+def test_ka10095_nonzero_return_code_raises_without_body_text() -> None:
+    client = KiwoomApiClient(app_key="k", secret_key="s")
+
+    async def fake(*_: Any, **__: Any) -> tuple[dict, dict]:
+        return {"return_code": 7, "return_msg": "SECRET-BODY-TEXT", "atn_stk_infr": []}, {}
+
+    client._post_tr = fake  # type: ignore[method-assign]
+    with pytest.raises(RuntimeError, match="ka10095 failed: return_code=7") as info:
+        asyncio.run(client.get_stock_info_batch(object(), ["005930"]))
+    assert "SECRET-BODY-TEXT" not in str(info.value)

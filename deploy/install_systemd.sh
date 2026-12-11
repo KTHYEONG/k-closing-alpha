@@ -30,6 +30,7 @@ systemctl --user enable --now \
   kca-auction-path.timer \
   kca-research-roster.timer \
   kca-postclose-snapshot.timer \
+  kca-broker-panel.timer \
   kca-market-context.timer \
   kca-sector-minute.timer \
   kca-decision-extras.timer \

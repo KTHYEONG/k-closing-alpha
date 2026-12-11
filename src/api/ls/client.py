@@ -5,7 +5,8 @@ from __future__ import annotations
 import asyncio
 import logging
 import re
-from typing import TYPE_CHECKING, Any, Literal
+from collections.abc import Sequence
+from typing import TYPE_CHECKING, Any, Final, Literal
 
 from src.api._common import deadline_remaining, now_seoul, parse_expires_in, resolve_chart_budget, validate_target_ymd
 from src.api._token_client import SharedTokenClientMixin
@@ -29,6 +30,8 @@ _HHMMSS_RE = re.compile(r"^\d{6}$")
 _UPCODE_RE = re.compile(r"^[0-9]{3}$")
 _SHCODE_RE = re.compile(r"^[0-9A-Z]{6}$")
 _LS_OK_RSP_CD = "00000"
+# t8407 accepts at most 50 concatenated codes per call (spec nrec limit).
+LS_MULTI_QUOTE_BATCH_MAX: Final[int] = 50
 
 LS_AUTH_REJECTED_RSP_CODES: frozenset[str] = AUTH_REJECTION_CODES["ls"]
 LS_THROTTLE_RSP_CODE: str = next(iter(RATE_LIMIT_RSP_CODES["ls"]))
@@ -625,6 +628,35 @@ class LsApiClient(SharedTokenClientMixin):
             {"upcode": str(item.get("upcode", "")), "hname": " ".join(str(item.get("hname", "")).split())}
             for item in body.get("t8424OutBlock") or []
         ]
+
+    async def get_multi_quotes(self, session: aiohttp.ClientSession, codes: Sequence[str]) -> list[dict[str, Any]]:
+        """Return the t8407 multi-quote rows for one batch of codes, in vendor order.
+
+        Args:
+            session: Open HTTP session.
+            codes: Six-character stock codes, concatenated without separator as shcode.
+
+        Returns:
+            The ``t8407OutBlock1`` rows, unchanged.
+
+        Raises:
+            ValueError: The batch is empty or larger than LS_MULTI_QUOTE_BATCH_MAX, or a code is not six characters.
+            RuntimeError: The vendor reply carries a non-``00000`` ``rsp_cd``.
+        """
+        if not 1 <= len(codes) <= LS_MULTI_QUOTE_BATCH_MAX:
+            raise ValueError(f"t8407 batch size must be 1..{LS_MULTI_QUOTE_BATCH_MAX}, got {len(codes)}")
+        if any(len(code) != 6 for code in codes):
+            raise ValueError("t8407 codes must be six characters")
+        body, _ = await self._post_tr(
+            session,
+            "t8407",
+            codes[0],
+            {"t8407InBlock": {"nrec": len(codes), "shcode": "".join(codes)}},
+            path="/stock/market-data",
+        )
+        if str(body.get("rsp_cd", "")) != _LS_OK_RSP_CD:
+            raise RuntimeError(f"LS t8407 failed: rsp_cd={body.get('rsp_cd')}")
+        return list(body.get("t8407OutBlock1") or [])
 
     async def get_sector_minute_bars(
         self, session: aiohttp.ClientSession, upcode: str, trading_date: str

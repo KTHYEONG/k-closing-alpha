@@ -1558,3 +1558,41 @@ def test_ls_orderbook_l1_rejects_bad_symbol(symbol: str) -> None:
     client = _ls_client()
     with pytest.raises(ValueError, match="six ASCII"):
         asyncio.run(client.get_orderbook_l1_series(object(), symbol))
+
+
+def test_t8407_concatenates_codes_and_sets_nrec() -> None:
+    client = _disable_pacing(_ls_client())
+    calls: list[tuple[str, str, dict[str, Any], str]] = []
+    rows = [{"shcode": "000020"}, {"shcode": "000660"}]
+
+    async def fake(
+        session: Any, tr_cd: str, tr_key: str, body: dict[str, Any], *, path: str = "", **_: Any
+    ) -> tuple[dict, dict]:
+        calls.append((tr_cd, tr_key, body, path))
+        return {"rsp_cd": "00000", "t8407OutBlock1": rows}, {}
+
+    client._post_tr = fake  # type: ignore[method-assign]
+    result = asyncio.run(client.get_multi_quotes(object(), ["000020", "000660"]))
+    assert calls == [
+        ("t8407", "000020", {"t8407InBlock": {"nrec": 2, "shcode": "000020000660"}}, "/stock/market-data")
+    ]
+    assert result == rows
+
+
+def test_t8407_bad_rsp_cd_raises() -> None:
+    client = _disable_pacing(_ls_client())
+
+    async def fake(*_: Any, **__: Any) -> tuple[dict, dict]:
+        return {"rsp_cd": "IGW00201", "t8407OutBlock1": []}, {}
+
+    client._post_tr = fake  # type: ignore[method-assign]
+    with pytest.raises(RuntimeError, match="LS t8407 failed: rsp_cd=IGW00201"):
+        asyncio.run(client.get_multi_quotes(object(), ["000020"]))
+
+
+def test_t8407_rejects_oversize_or_malformed_batch() -> None:
+    client = _disable_pacing(_ls_client())
+    with pytest.raises(ValueError, match="batch size"):
+        asyncio.run(client.get_multi_quotes(object(), [f"{i:06d}" for i in range(51)]))
+    with pytest.raises(ValueError, match="six characters"):
+        asyncio.run(client.get_multi_quotes(object(), ["0000200"]))

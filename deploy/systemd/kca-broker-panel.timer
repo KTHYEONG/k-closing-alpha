@@ -1,0 +1,12 @@
+[Unit]
+Description=KCA post-close broker daily panel (Mon-Fri 15:33:30 and 16:33:30 KST, shadow)
+
+[Timer]
+OnCalendar=Mon..Fri 15:33:30 Asia/Seoul
+OnCalendar=Mon..Fri 16:33:30 Asia/Seoul
+AccuracySec=1s
+Persistent=false
+Unit=kca-broker-panel.service
+
+[Install]
+WantedBy=timers.target

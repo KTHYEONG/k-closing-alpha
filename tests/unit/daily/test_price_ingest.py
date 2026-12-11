@@ -2,10 +2,13 @@
 from __future__ import annotations
 
 import asyncio
+from types import SimpleNamespace
 
 import numpy as np
 import pandas as pd
 import pytest
+
+from src.data import research_store
 
 CAL = pd.bdate_range("2015-11-02", "2026-09-11")
 
@@ -2122,3 +2125,33 @@ def test_run_price_ingest_accepts_aware_today(monkeypatch, tmp_path) -> None:
     ))
     assert outcomes[0][0] == "DEGRADED" and outcomes[0][1]["reason"] == "stale_panel"
     assert report.stale_panel is True
+
+
+@pytest.fixture(autouse=True)
+def _isolated_research_root(monkeypatch, tmp_path):
+    monkeypatch.setattr(research_store, "settings", SimpleNamespace(HISTORY_DIR=tmp_path / "history"))
+
+
+def test_ingest_unchanged_by_compare_failure(monkeypatch, tmp_path) -> None:
+    # Given: the same KRX days ingested twice; the first run's compare hook raises OSError
+    import src.daily.price_ingest as ingest_mod
+
+    published = {"2026-09-08", "2026-09-09", "2026-09-10"}
+    real_compare = ingest_mod.compare_with_krx
+    reports, panels = [], []
+    for label, failing in (("failing", True), ("clean", False)):
+        path = tmp_path / f"ph_{label}.parquet"
+        mod, days, _calls = _orchestrate_fakes(monkeypatch, published)
+        monkeypatch.setattr(mod, "compare_with_krx", real_compare)
+        if failing:
+            def _boom(*args, **kwargs):
+                raise OSError("compare unavailable")
+
+            monkeypatch.setattr(mod, "compare_with_krx", _boom)
+        _write_panel(path, _panel_rows("000001", [days["2026-09-07"], days["2026-09-08"], days["2026-09-09"]], [10000.0] * 3))
+        # When
+        reports.append(asyncio.run(mod.run_price_ingest(today=pd.Timestamp("2026-09-11"), path=path, krx_cfg=object(), kis=FakeKis(), kiwoom=FakeKiwoom())))
+        panels.append(pd.read_parquet(path))
+    # Then: the ingest report and the written panel are identical with or without the compare failure
+    assert reports[0] == reports[1]
+    pd.testing.assert_frame_equal(panels[0], panels[1])
