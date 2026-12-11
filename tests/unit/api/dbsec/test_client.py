@@ -567,3 +567,42 @@ def test_dbsec_vendor_failure_log_masks_credentials(caplog) -> None:
     assert "VENDOR_FAILURE" in text
     assert "SECRET123" not in text
     assert "abc.def.ghi" not in text
+
+
+def test_multiprice_body_and_limit() -> None:
+    client = _client()
+    seen: dict[str, Any] = {}
+
+    async def fake_post(session: Any, path: str, body: dict, *, cont_key: str = "", scope: str, code: str = "") -> tuple[dict, dict]:
+        seen.update(path=path, body=body, scope=scope, code=code)
+        return {"rsp_cd": "00000", "Out": [{"Iscd": "005930", "Prpr": "5000"}]}, {}
+
+    client._post = fake_post  # type: ignore[method-assign]
+    rows = asyncio.run(client.get_multi_price(object(), ["005930", "000660"]))  # type: ignore[arg-type]
+    assert rows == [{"Iscd": "005930", "Prpr": "5000"}]
+    assert seen["path"] == "/api/v1/quote/kr-stock/inquiry/multiprice"
+    assert seen["scope"] == "quote" and seen["code"] == "005930"
+    assert seen["body"] == {
+        "dataCnt": "2",
+        "InputCondMrktDivCode1": "J",
+        "InputIscd1": "005930",
+        "InputCondMrktDivCode2": "J",
+        "InputIscd2": "000660",
+    }
+    with pytest.raises(ValueError, match=r"batch size must be 1\.\.50"):
+        asyncio.run(client.get_multi_price(object(), []))  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match=r"batch size must be 1\.\.50"):
+        asyncio.run(client.get_multi_price(object(), ["005930"] * 51))  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="invalid code"):
+        asyncio.run(client.get_multi_price(object(), ["5930"]))  # type: ignore[arg-type]
+
+
+def test_multiprice_error_code_raises() -> None:
+    client = _client()
+
+    async def fake_post(session: Any, path: str, body: dict, *, cont_key: str = "", scope: str, code: str = "") -> tuple[dict, dict]:
+        return {"rsp_cd": "IGW00000", "rsp_msg": "bad"}, {}
+
+    client._post = fake_post  # type: ignore[method-assign]
+    with pytest.raises(RuntimeError, match="DB MULTIPRICE failed: rsp_cd=IGW00000"):
+        asyncio.run(client.get_multi_price(object(), ["005930"]))  # type: ignore[arg-type]

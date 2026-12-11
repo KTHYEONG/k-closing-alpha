@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import re
+from collections.abc import Sequence
 from typing import TYPE_CHECKING, Any
 
 from src.api._common import (
@@ -39,6 +40,8 @@ DB_AUCTION_PATH_HOUR_CLASS: str = "8"
 
 _CHARTMIN_PATH = "/api/v1/quote/kr-chart/min"
 _AUCTION_PATH = "/api/v1/quote/kr-stock/inquiry/daily-price"
+_MULTIPRICE_PATH = "/api/v1/quote/kr-stock/inquiry/multiprice"
+DB_MULTIPRICE_BATCH_MAX: int = 50
 _OAUTH_PATH = "/oauth2/token"
 
 
@@ -296,6 +299,21 @@ class DbsecApiClient(SharedTokenClientMixin):
             "pages_fetched": pages_fetched,
             "continuation": metadata,
         }
+
+    async def get_multi_price(self, session: aiohttp.ClientSession, codes: Sequence[str]) -> list[dict[str, Any]]:
+        """Return the MULTIPRICE ``Out`` rows for one batch of KRX stock codes, in vendor order."""
+        if not 1 <= len(codes) <= DB_MULTIPRICE_BATCH_MAX:
+            raise ValueError(f"DB MULTIPRICE batch size must be 1..{DB_MULTIPRICE_BATCH_MAX}, got {len(codes)}")
+        body: dict[str, Any] = {"dataCnt": str(len(codes))}
+        for index, code in enumerate(codes, start=1):
+            self._check_code(code)
+            body[f"InputCondMrktDivCode{index}"] = "J"
+            body[f"InputIscd{index}"] = str(code)
+        data, _ = await self._post(session, _MULTIPRICE_PATH, body, scope="quote", code=str(codes[0]))
+        if not isinstance(data, dict) or str(data.get("rsp_cd", "")) != "00000":
+            rsp_cd = data.get("rsp_cd") if isinstance(data, dict) else None
+            raise RuntimeError(f"DB MULTIPRICE failed: rsp_cd={rsp_cd}")
+        return list(data.get("Out") or [])
 
     async def get_auction_path(
         self,

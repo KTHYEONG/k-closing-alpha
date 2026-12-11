@@ -1,0 +1,13 @@
+[Unit]
+Description=KCA broker aftermarket-inclusive daily volume capture (no orders)
+OnFailure=kca-alert@%n.service
+
+[Service]
+Type=oneshot
+WorkingDirectory=%h/k-closing-alpha
+EnvironmentFile=%h/quant-secrets/k-closing-alpha.env
+Environment=TZ=Asia/Seoul
+Environment=KIS_DATA_ROLE=batch
+TimeoutStartSec=8min
+ExecStart=%h/.local/lib/kca/kca-run broker-volume --admission standard -- uv run python -m src.daily.broker_volume
+ExecStopPost=-/usr/bin/docker rm -f kca-broker-volume

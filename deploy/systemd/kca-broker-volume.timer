@@ -1,0 +1,12 @@
+[Unit]
+Description=KCA broker aftermarket-inclusive daily volume capture (Mon-Fri 20:22 and 20:28 KST)
+
+[Timer]
+OnCalendar=Mon..Fri 20:22:00 Asia/Seoul
+OnCalendar=Mon..Fri 20:28:00 Asia/Seoul
+AccuracySec=1s
+Persistent=false
+Unit=kca-broker-volume.service
+
+[Install]
+WantedBy=timers.target
