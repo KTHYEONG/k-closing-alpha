@@ -314,3 +314,23 @@ def test_classification_gap_dates_empty_panel_has_no_gaps(tmp_path) -> None:
     pd.DataFrame({"date": pd.to_datetime([]), "symbol": pd.Series([], dtype=str)}).to_parquet(path)
 
     assert classification_gap_dates([pd.Timestamp("2026-09-08")], path=path) == []
+
+
+def test_classification_ingest_unchanged_by_compare_failure(tmp_path):
+    day = pd.Timestamp("2026-09-18")
+    batch = pd.DataFrame([
+        {"date": day, "symbol": "A", "security_group": "주권", "security_kind": "보통주",
+         "section_type": "", "is_screenable": True},
+        {"date": day, "symbol": "B", "security_group": "주권", "security_kind": "보통주",
+         "section_type": "SPAC(소속부없음)", "is_screenable": False},
+    ])
+    results = {}
+    for label, hook in (("failing", {"side_effect": OSError("disk")}), ("absent", {"return_value": None})):
+        target = tmp_path / label / "security_classification.parquet"
+        with patch("src.daily.security_classification.fetch_security_classification", return_value=batch), patch(
+            "src.daily.security_classification.compare_classification", **hook
+        ):
+            out = run_security_classification_ingest([day], path=target, krx_cfg=_cfg())
+        results[label] = (out, pd.read_parquet(target))
+    assert results["failing"][0] == results["absent"][0]
+    pd.testing.assert_frame_equal(results["failing"][1], results["absent"][1])

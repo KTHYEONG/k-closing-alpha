@@ -1596,3 +1596,83 @@ def test_t8407_rejects_oversize_or_malformed_batch() -> None:
         asyncio.run(client.get_multi_quotes(object(), [f"{i:06d}" for i in range(51)]))
     with pytest.raises(ValueError, match="six characters"):
         asyncio.run(client.get_multi_quotes(object(), ["0000200"]))
+
+
+def test_t8436_single_call_gubun_zero() -> None:
+    client = _disable_pacing(_ls_client())
+    calls: list[tuple[str, str, dict[str, Any], str]] = []
+    rows = [{"shcode": "005930", "gubun": "1"}]
+
+    async def fake(
+        session: Any, tr_cd: str, tr_key: str, body: dict[str, Any], *, path: str = "", **_: Any
+    ) -> tuple[dict, dict]:
+        calls.append((tr_cd, tr_key, body, path))
+        return {"rsp_cd": "00000", "t8436OutBlock": rows}, {}
+
+    client._post_tr = fake  # type: ignore[method-assign]
+    assert asyncio.run(client.get_stock_master(object())) == rows
+    assert calls == [("t8436", "0", {"t8436InBlock": {"gubun": "0"}}, "/stock/etc")]
+
+
+def test_t8436_bad_rsp_cd_raises() -> None:
+    client = _disable_pacing(_ls_client())
+
+    async def fake(*_: Any, **__: Any) -> tuple[dict, dict]:
+        return {"rsp_cd": "IGW00201"}, {}
+
+    client._post_tr = fake  # type: ignore[method-assign]
+    with pytest.raises(RuntimeError, match="LS t8436 failed"):
+        asyncio.run(client.get_stock_master(object()))
+
+
+def test_t1404_follows_cts_until_tr_cont_n() -> None:
+    client = _disable_pacing(_ls_client())
+    calls: list[dict[str, Any]] = []
+    pages = [
+        ({"rsp_cd": "00000", "t1404OutBlock": [{"shcode": "000100", "cts_shcode": "229000"}]}, {"tr_cont": "Y"}),
+        ({"rsp_cd": "00000", "t1404OutBlock": [{"shcode": "229001", "cts_shcode": ""}]}, {"tr_cont": "N"}),
+    ]
+
+    async def fake(
+        session: Any,
+        tr_cd: str,
+        tr_key: str,
+        body: dict[str, Any],
+        *,
+        tr_cont: str = "N",
+        tr_cont_key: str = "",
+        path: str = "",
+        **_: Any,
+    ) -> tuple[dict, dict]:
+        calls.append({"tr_cont": tr_cont, "tr_cont_key": tr_cont_key, "body": body, "path": path, "key": tr_key})
+        return pages[len(calls) - 1]
+
+    client._post_tr = fake  # type: ignore[method-assign]
+    rows = asyncio.run(client.get_designated_issues(object(), market="2", check="1", max_pages=5))
+    assert [r["shcode"] for r in rows] == ["000100", "229001"]
+    assert len(calls) == 2
+    assert calls[0] == {
+        "tr_cont": "N",
+        "tr_cont_key": "",
+        "body": {"t1404InBlock": {"gubun": "2", "jongchk": "1", "cts_shcode": " "}},
+        "path": "/stock/market-data",
+        "key": "2",
+    }
+    assert calls[1]["tr_cont"] == "Y"
+    assert calls[1]["tr_cont_key"] == "229000"
+    assert calls[1]["body"]["t1404InBlock"]["cts_shcode"] == "229000"
+
+
+def test_t1404_page_cap_raises() -> None:
+    client = _disable_pacing(_ls_client())
+    requests = 0
+
+    async def fake(*_: Any, **__: Any) -> tuple[dict, dict]:
+        nonlocal requests
+        requests += 1
+        return {"rsp_cd": "00000", "t1404OutBlock": [{"shcode": "000100", "cts_shcode": "000100"}]}, {"tr_cont": "Y"}
+
+    client._post_tr = fake  # type: ignore[method-assign]
+    with pytest.raises(RuntimeError, match="LS t1404 page cap reached"):
+        asyncio.run(client.get_designated_issues(object(), market="2", check="4", max_pages=3))
+    assert requests == 3

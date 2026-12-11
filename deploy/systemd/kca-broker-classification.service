@@ -1,0 +1,13 @@
+[Unit]
+Description=KCA broker security classification snapshot (shadow, no orders)
+OnFailure=kca-alert@%n.service
+
+[Service]
+Type=oneshot
+WorkingDirectory=%h/k-closing-alpha
+EnvironmentFile=%h/quant-secrets/k-closing-alpha.env
+Environment=TZ=Asia/Seoul
+Environment=KIS_DATA_ROLE=batch
+TimeoutStartSec=15min
+ExecStart=%h/.local/lib/kca/kca-run broker-classification --admission standard -- uv run python -m src.daily.broker_classification
+ExecStopPost=-/usr/bin/docker rm -f kca-broker-classification

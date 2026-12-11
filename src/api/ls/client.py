@@ -658,6 +658,77 @@ class LsApiClient(SharedTokenClientMixin):
             raise RuntimeError(f"LS t8407 failed: rsp_cd={body.get('rsp_cd')}")
         return list(body.get("t8407OutBlock1") or [])
 
+    async def get_stock_master(self, session: aiohttp.ClientSession) -> list[dict[str, Any]]:
+        """Return every listed issue's t8436 master row (both markets, all security types) in one call.
+
+        Args:
+            session: Open HTTP session.
+
+        Returns:
+            The ``t8436OutBlock`` rows, unchanged.
+
+        Raises:
+            RuntimeError: The vendor reply carries a non-``00000`` ``rsp_cd``.
+        """
+        body, _ = await self._post_tr(
+            session,
+            "t8436",
+            "0",
+            {"t8436InBlock": {"gubun": "0"}},
+            path="/stock/etc",
+        )
+        if str(body.get("rsp_cd", "")) != _LS_OK_RSP_CD:
+            raise RuntimeError(f"LS t8436 failed: rsp_cd={body.get('rsp_cd')}")
+        return list(body.get("t8436OutBlock") or [])
+
+    async def get_designated_issues(
+        self,
+        session: aiohttp.ClientSession,
+        *,
+        market: Literal["1", "2"],
+        check: Literal["1", "2", "3", "4"],
+        max_pages: int,
+    ) -> list[dict[str, Any]]:
+        """Return every t1404 designated issue for one market and check, following continuation pages.
+
+        Args:
+            session: Open HTTP session.
+            market: ``1`` KOSPI, ``2`` KOSDAQ.
+            check: ``1`` administrative issue, ``4`` investment-caution alert.
+            max_pages: Upper bound on requests for this list.
+
+        Returns:
+            The ``t1404OutBlock`` rows of all pages, in vendor order.
+
+        Raises:
+            RuntimeError: The vendor reply is not ``00000``, or pages remain after ``max_pages`` requests.
+                A truncated list is never returned.
+        """
+        rows: list[dict[str, Any]] = []
+        cts_shcode = " "
+        tr_cont = "N"
+        tr_cont_key = ""
+        for _ in range(max_pages):
+            body, headers = await self._post_tr(
+                session,
+                "t1404",
+                market,
+                {"t1404InBlock": {"gubun": market, "jongchk": check, "cts_shcode": cts_shcode}},
+                tr_cont=tr_cont,
+                tr_cont_key=tr_cont_key,
+                path="/stock/market-data",
+            )
+            if str(body.get("rsp_cd", "")) != _LS_OK_RSP_CD:
+                raise RuntimeError(f"LS t1404 failed: rsp_cd={body.get('rsp_cd')}")
+            page = list(body.get("t1404OutBlock") or [])
+            rows.extend(page)
+            cts_shcode = str(page[-1].get("cts_shcode", "")) if page else ""
+            if str(headers.get("tr_cont", "N")) != "Y" or not cts_shcode.strip():
+                return rows
+            tr_cont = "Y"
+            tr_cont_key = cts_shcode
+        raise RuntimeError("LS t1404 page cap reached")
+
     async def get_sector_minute_bars(
         self, session: aiohttp.ClientSession, upcode: str, trading_date: str
     ) -> dict[str, Any]:

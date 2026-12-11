@@ -1,0 +1,11 @@
+[Unit]
+Description=KCA broker security classification snapshot (Mon-Fri 18:45 KST, shadow)
+
+[Timer]
+OnCalendar=Mon..Fri 18:45:00 Asia/Seoul
+AccuracySec=1s
+Persistent=false
+Unit=kca-broker-classification.service
+
+[Install]
+WantedBy=timers.target

@@ -16,6 +16,7 @@ from src.backfill.altdata.krx_api import (
     KRX_ENDPOINT_STK_BASE_INFO,
     fetch_krx_openapi_day_strict,
 )
+from src.daily.broker_classification import compare_classification
 from src.data.capture_contracts import PageObserver
 from src.data.parquet_codec import write_altdata_panel_parquet
 from src.data.screenable_class import SECURITY_CLASSIFICATION_PARQUET_FILENAME
@@ -136,6 +137,18 @@ def merge_security_classification(existing: pd.DataFrame, new_rows: pd.DataFrame
     return merged.sort_values(["symbol", "date"], kind="stable").reset_index(drop=True)
 
 
+def _compare_broker_classification(day: pd.Timestamp, krx_rows: pd.DataFrame) -> None:
+    """Shadow-compare one day's KRX classification with the broker snapshot; never affects the panel."""
+    try:
+        compare_classification(day.date(), krx_rows)
+    except (OSError, ValueError, KeyError, TypeError, ArithmeticError) as exc:
+        logger.warning(
+            "[DATA] stage=broker_classification_compare status=FAILED date=%s error=%s",
+            day.date().isoformat(),
+            type(exc).__name__,
+        )
+
+
 def run_security_classification_ingest(
     trade_dates: Sequence[pd.Timestamp],
     *,
@@ -187,6 +200,8 @@ def run_security_classification_ingest(
     merged = merge_security_classification(existing, batch)
     out_path.parent.mkdir(parents=True, exist_ok=True)
     write_altdata_panel_parquet(merged, out_path)
+    for d, frame in zip(dates, frames, strict=True):
+        _compare_broker_classification(d, frame)
     logger.info(
         "[DATA] stage=security_classification_ingest dates=%s n_fetched=%d n_written=%d n_admin=%d n_alert=%d n_spac=%d n_non_common=%d",
         [d.strftime("%Y-%m-%d") for d in dates],
