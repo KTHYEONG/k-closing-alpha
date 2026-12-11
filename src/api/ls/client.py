@@ -698,7 +698,7 @@ class LsApiClient(SharedTokenClientMixin):
             max_pages: Upper bound on requests for this list.
 
         Returns:
-            The ``t1404OutBlock`` rows of all pages, in vendor order.
+            The ``t1404OutBlock1`` rows of all pages, in vendor order.
 
         Raises:
             RuntimeError: The vendor reply is not ``00000``, or pages remain after ``max_pages`` requests.
@@ -720,13 +720,14 @@ class LsApiClient(SharedTokenClientMixin):
             )
             if str(body.get("rsp_cd", "")) != _LS_OK_RSP_CD:
                 raise RuntimeError(f"LS t1404 failed: rsp_cd={body.get('rsp_cd')}")
-            page = list(body.get("t1404OutBlock") or [])
-            rows.extend(page)
-            cts_shcode = str(page[-1].get("cts_shcode", "")) if page else ""
+            # t1404OutBlock is the continuation object; the issue rows are the t1404OutBlock1 array.
+            rows.extend(list(body.get("t1404OutBlock1") or []))
+            cont_block = body.get("t1404OutBlock")
+            cts_shcode = str(cont_block.get("cts_shcode", "")) if isinstance(cont_block, dict) else ""
             if str(headers.get("tr_cont", "N")) != "Y" or not cts_shcode.strip():
                 return rows
             tr_cont = "Y"
-            tr_cont_key = cts_shcode
+            tr_cont_key = str(headers.get("tr_cont_key", "")) or cts_shcode
         raise RuntimeError("LS t1404 page cap reached")
 
     async def get_sector_minute_bars(

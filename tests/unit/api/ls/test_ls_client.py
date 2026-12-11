@@ -1629,8 +1629,11 @@ def test_t1404_follows_cts_until_tr_cont_n() -> None:
     client = _disable_pacing(_ls_client())
     calls: list[dict[str, Any]] = []
     pages = [
-        ({"rsp_cd": "00000", "t1404OutBlock": [{"shcode": "000100", "cts_shcode": "229000"}]}, {"tr_cont": "Y"}),
-        ({"rsp_cd": "00000", "t1404OutBlock": [{"shcode": "229001", "cts_shcode": ""}]}, {"tr_cont": "N"}),
+        (
+            {"rsp_cd": "00000", "t1404OutBlock": {"cts_shcode": "229000"}, "t1404OutBlock1": [{"shcode": "000100"}]},
+            {"tr_cont": "Y"},
+        ),
+        ({"rsp_cd": "00000", "t1404OutBlock": {"cts_shcode": ""}, "t1404OutBlock1": [{"shcode": "229001"}]}, {"tr_cont": "N"}),
     ]
 
     async def fake(
@@ -1663,6 +1666,27 @@ def test_t1404_follows_cts_until_tr_cont_n() -> None:
     assert calls[1]["body"]["t1404InBlock"]["cts_shcode"] == "229000"
 
 
+def test_t1404_prefers_header_continuation_key() -> None:
+    client = _disable_pacing(_ls_client())
+    keys: list[str] = []
+    pages = [
+        (
+            {"rsp_cd": "00000", "t1404OutBlock": {"cts_shcode": "229000"}, "t1404OutBlock1": [{"shcode": "000100"}]},
+            {"tr_cont": "Y", "tr_cont_key": "HDRKEY"},
+        ),
+        ({"rsp_cd": "00000", "t1404OutBlock": {"cts_shcode": ""}, "t1404OutBlock1": []}, {"tr_cont": "N"}),
+    ]
+
+    async def fake(*_: Any, tr_cont_key: str = "", **__: Any) -> tuple[dict, dict]:
+        keys.append(tr_cont_key)
+        return pages[len(keys) - 1]
+
+    client._post_tr = fake  # type: ignore[method-assign]
+    rows = asyncio.run(client.get_designated_issues(object(), market="1", check="4", max_pages=5))
+    assert [r["shcode"] for r in rows] == ["000100"]
+    assert keys == ["", "HDRKEY"]
+
+
 def test_t1404_page_cap_raises() -> None:
     client = _disable_pacing(_ls_client())
     requests = 0
@@ -1670,7 +1694,10 @@ def test_t1404_page_cap_raises() -> None:
     async def fake(*_: Any, **__: Any) -> tuple[dict, dict]:
         nonlocal requests
         requests += 1
-        return {"rsp_cd": "00000", "t1404OutBlock": [{"shcode": "000100", "cts_shcode": "000100"}]}, {"tr_cont": "Y"}
+        return (
+            {"rsp_cd": "00000", "t1404OutBlock": {"cts_shcode": "000100"}, "t1404OutBlock1": [{"shcode": "000100"}]},
+            {"tr_cont": "Y"},
+        )
 
     client._post_tr = fake  # type: ignore[method-assign]
     with pytest.raises(RuntimeError, match="LS t1404 page cap reached"):

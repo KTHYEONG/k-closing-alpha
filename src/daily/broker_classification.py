@@ -325,7 +325,7 @@ async def run_broker_classification(
                     endpoint=_DESIGNATION_ENDPOINT,
                     started=started,
                     received=received,
-                    payload={"t1404OutBlock": rows, "jongchk": check},
+                    payload={"t1404OutBlock1": rows, "jongchk": check},
                 )
                 designations[check] = [_text(r.get("shcode")) for r in rows]
     except _VENDOR_FAILURES as exc:
