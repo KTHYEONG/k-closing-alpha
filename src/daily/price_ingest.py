@@ -35,7 +35,7 @@ from src.backfill.altdata.krx_api import (
     fetch_krx_openapi_day_strict,
 )
 from src.config.market_session import MAX_PREV_TRADING_DAY_LOOKBACK, PRICE_INGEST_STALE_ALERT_FROM_HHMMSS
-from src.daily.broker_panel import compare_with_krx
+from src.daily.broker_rows import broker_source_active, load_broker_rows
 from src.data.capture_contracts import (
     BrokerPayload,
     CaptureContext,
@@ -50,6 +50,7 @@ from src.data.capture_store import resolve_capture_root as _capture_root
 from src.data.io_utils import store_write_lock
 from src.data.panel_integrity import heal_price_history_panel
 from src.data.parquet_codec import write_price_history_parquet
+from src.data.price_rows import KRX_ROW_COLUMNS, MIN_DAILY_ROW_RATIO
 from src.data.session_calendar import SessionDay, SessionKind, resolve_session_day
 from src.ml.topk_history_features import resolve_prev_trading_day
 from src.strategy.contract import derive_chg_ratio
@@ -76,19 +77,6 @@ KRX_REQUIRED_COLUMNS: tuple[str, ...] = (
     "ACC_TRDVAL",
     "MKTCAP",
 )
-KRX_ROW_COLUMNS: tuple[str, ...] = (
-    "date",
-    "symbol",
-    "open",
-    "high",
-    "low",
-    "close",
-    "prev_close",
-    "volume",
-    "trade_value_100m",
-    "market_cap_100m",
-    "market",
-)
 FLOW_COLUMNS: tuple[str, ...] = ("inst_netbuy", "foreign_netbuy", "program_netbuy")
 INDEX_COLUMNS: tuple[str, ...] = ("kospi_pct", "kosdaq_pct", "v_kospi", "v_kosdaq")
 # KIS 업종코드: 0001=코스피 종합, 1001=코스닥 종합 (pykrx 코드 1001/2001 과 다르다)
@@ -107,8 +95,6 @@ MIN_FLOW_COVERAGE: float = 0.99
 PRICE_EVENT_TOLERANCE: float = 0.5
 # base(CMPPREVDD)-base(FLUC_RT) 상대오차 상한: 최대 7e-5, p99.9 5e-5 (5,522행, 2026-09-22 or-vps 실측)
 KRX_BASE_CROSSCHECK_RTOL: float = 0.005
-# 일자별 행수 비율 하한: 2020년 이후 최소 0.9973 (2026-09-22 or-vps 실측)
-MIN_DAILY_ROW_RATIO: float = 0.97
 # 전일 동일 OHLCV 비중 상한: 2020년 이후 최대 0.0013 (2026-09-22 or-vps 실측)
 MAX_STALE_SHARE: float = 0.05
 KRW_PER_100M: float = 1e8
@@ -180,6 +166,7 @@ class IngestReport:
     n_flow_repaired: int = 0
     panel_max_date: str = ""
     stale_panel: bool = False
+    sources: dict[str, str] = field(default_factory=dict)
 
 
 def _to_num(s: pd.Series) -> pd.Series:
@@ -1095,6 +1082,29 @@ def price_ingest_krx_config(run_day: pd.Timestamp, budget: KrxRetryBudget = PRIC
     )
 
 
+def _rows_for_date(
+    trade_date: pd.Timestamp, run_day: pd.Timestamp, cfg: AltDataFetchConfig, observer: PageObserver
+) -> tuple[pd.DataFrame, str]:
+    """Return one trading day's price_history rows and their source: broker captures once active, else KRX."""
+    day = pd.Timestamp(trade_date).normalize()
+    if broker_source_active(day.date(), run_day.date()):
+        rows, counts = load_broker_rows(day.date())
+        source = "broker"
+        excluded = {k: v for k, v in counts.items() if k != "eligible"}
+        eligible = counts.get("eligible", 0)
+    else:
+        rows = fetch_krx_daily(trade_date, cfg, on_page=observer)
+        source, excluded, eligible = "krx", {}, len(rows)
+    logger.info(
+        "[DATA] stage=price_ingest_source date=%s source=%s eligible=%d excluded=%s",
+        day.date(),
+        source,
+        eligible,
+        excluded,
+    )
+    return rows, source
+
+
 async def run_price_ingest(
     *,
     today: pd.Timestamp | None = None,
@@ -1164,17 +1174,18 @@ async def run_price_ingest(
             kosdaq = await fetch_index_closes(kis, session, KIS_INDEX_KOSDAQ_CODE, INDEX_HISTORY_START, run_day)
             trading = sorted(pd.Timestamp(d) for d in kospi["date"])
             fetched: dict[pd.Timestamp, pd.DataFrame] = {}
+            price_sources: dict[str, str] = {}
             prior = panel[pd.to_datetime(panel["date"]).dt.normalize() == panel_max] if not panel.empty else panel
             for d in plan_new_dates(panel_max, trading, run_day):
                 trade_date = d
                 krx_cfg = cfg
                 observer = _price_page_observer(store, pd.Timestamp(trade_date).normalize().date(), run_id)
-                krx_rows = fetch_krx_daily(trade_date, krx_cfg, on_page=observer)
-                rows = krx_rows
+                rows, source = _rows_for_date(trade_date, run_day, krx_cfg, observer)
                 if rows.empty:
                     break  # 미게시: 이후 날짜는 연속성 때문에 시도하지 않는다
                 check_day_continuity(rows, prior)
                 fetched[d] = rows
+                price_sources[d.strftime("%Y-%m-%d")] = source
                 prior = rows
             anchor = max(fetched) if fetched else panel_max
             window = [d for d in trading if d <= anchor][-FLOW_WINDOW_TRADING_DAYS:]
@@ -1189,11 +1200,11 @@ async def run_price_ingest(
                     trade_date = d
                     krx_cfg = cfg
                     observer = _price_page_observer(store, pd.Timestamp(trade_date).normalize().date(), run_id)
-                    krx_rows = fetch_krx_daily(trade_date, krx_cfg, on_page=observer)
-                    rows = krx_rows
+                    rows, source = _rows_for_date(trade_date, run_day, krx_cfg, observer)
                     if rows.empty:
-                        raise RuntimeError(f"KRX returned no rows for past trading day {d.date()}")
+                        raise RuntimeError(f"{source} source returned no rows for past trading day {d.date()}")
                     fetched[d] = rows
+                    price_sources[d.strftime("%Y-%m-%d")] = source
                 tail = select_tail_rows(pd.concat(list(fetched.values()), ignore_index=True), panel_last)
             repairs = plan_flow_repairs(panel, window[0])
             symbols = sorted(set(tail["symbol"].astype(str)) | set(repairs))
@@ -1271,13 +1282,6 @@ async def run_price_ingest(
                         pd.Timestamp(anchor).normalize().date(), run_id, "price-adjusted", symbol="adjusted"
                     ),
                 )
-    for d, rows in sorted(fetched.items()):
-        try:
-            compare_with_krx(d.date(), rows)
-        except (OSError, ValueError, KeyError, TypeError, ArithmeticError) as exc:
-            logger.warning(
-                "[DATA] stage=broker_panel_compare status=FAILED date=%s error=%s", d.date(), type(exc).__name__
-            )
     report = IngestReport(
         ingested_dates=[d.strftime("%Y-%m-%d") for d in sorted(fetched)],
         n_new_rows=len(new_rows),
@@ -1292,9 +1296,10 @@ async def run_price_ingest(
         n_flow_repaired=n_repaired,
         panel_max_date=panel_max_str,
         stale_panel=is_stale,
+        sources=price_sources,
     )
     logger.info(
-        "[DATA] stage=price_ingest dates=%s rows=%d events=%d sources=%s wrote=%s path=%s repaired=%d shortfall=%s program_shortfall=%s",
+        "[DATA] stage=price_ingest dates=%s rows=%d events=%d sources=%s wrote=%s path=%s repaired=%d shortfall=%s program_shortfall=%s price_sources=%s",
         report.ingested_dates,
         report.n_new_rows,
         report.n_corporate_events,
@@ -1304,6 +1309,7 @@ async def run_price_ingest(
         n_repaired,
         shortfall,
         program_shortfall,
+        price_sources,
     )
     if shortfall or program_shortfall:
         logger.warning(

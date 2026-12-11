@@ -88,3 +88,16 @@ def test_research_writer_refuses_evicted_partition() -> None:
     with pytest.raises(EvictedPartitionError):
         write_research_partition(pd.DataFrame({"symbol": ["A"]}), "postclose_strength", DATE, overwrite=True)
     assert not target.exists()
+
+
+def test_list_partition_dates_ascending_and_skips_foreign_files() -> None:
+    write_research_partition(pd.DataFrame({"symbol": ["A"]}), "broker_krx_validation", "2026-12-15", overwrite=False)
+    write_research_partition(pd.DataFrame({"symbol": ["A"]}), "broker_krx_validation", "2026-12-14", overwrite=False)
+    stray = research_partition_path("broker_krx_validation", "2026-12-14").with_name("notes.parquet")
+    stray.write_bytes(b"x")
+
+    assert research_store.list_research_partition_dates("broker_krx_validation") == ["2026-12-14", "2026-12-15"]
+
+
+def test_list_partition_dates_missing_dataset_is_empty() -> None:
+    assert research_store.list_research_partition_dates("broker_never_written") == []

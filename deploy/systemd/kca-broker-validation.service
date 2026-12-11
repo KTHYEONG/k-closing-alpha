@@ -1,0 +1,13 @@
+[Unit]
+Description=KCA broker daily KRX validation (no orders)
+OnFailure=kca-alert@%n.service
+
+[Service]
+Type=oneshot
+WorkingDirectory=%h/k-closing-alpha
+EnvironmentFile=%h/quant-secrets/k-closing-alpha.env
+Environment=TZ=Asia/Seoul
+Environment=KIS_DATA_ROLE=batch
+TimeoutStartSec=30min
+ExecStart=%h/.local/lib/kca/kca-run broker-validation --admission standard -- uv run python -m src.daily.broker_validation
+ExecStopPost=-/usr/bin/docker rm -f kca-broker-validation

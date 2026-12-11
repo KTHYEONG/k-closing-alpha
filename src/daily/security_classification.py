@@ -16,9 +16,11 @@ from src.backfill.altdata.krx_api import (
     KRX_ENDPOINT_STK_BASE_INFO,
     fetch_krx_openapi_day_strict,
 )
-from src.daily.broker_classification import compare_classification
+from src.daily.broker_classification import BROKER_CLASSIFICATION_DATASET, compare_classification
+from src.daily.broker_rows import broker_source_active
 from src.data.capture_contracts import PageObserver
 from src.data.parquet_codec import write_altdata_panel_parquet
+from src.data.research_store import read_research_partition, research_partition_path
 from src.data.screenable_class import SECURITY_CLASSIFICATION_PARQUET_FILENAME
 
 logger = logging.getLogger(__name__)
@@ -149,6 +151,39 @@ def _compare_broker_classification(day: pd.Timestamp, krx_rows: pd.DataFrame) ->
         )
 
 
+def classification_from_broker(trade_date: pd.Timestamp) -> pd.DataFrame:
+    """Map one day's broker classification snapshot to SECURITY_CLASSIFICATION_COLUMNS.
+
+    Args:
+        trade_date: Trading date of the broker_classification partition (written at 18:45 that day).
+
+    Returns:
+        Frame with SECURITY_CLASSIFICATION_COLUMNS; empty when the broker partition is absent.
+    """
+    day = pd.Timestamp(trade_date).normalize()
+    iso = day.date().isoformat()
+    if not research_partition_path(BROKER_CLASSIFICATION_DATASET, iso).exists():
+        return pd.DataFrame(columns=list(SECURITY_CLASSIFICATION_COLUMNS))
+    raw = read_research_partition(BROKER_CLASSIFICATION_DATASET, iso)
+    sections = [
+        raw["designated_admin"].astype(bool).map({True: "관리종목", False: ""}),
+        raw["designated_caution"].astype(bool).map({True: "투자주의환기", False: ""}),
+        raw["spac"].astype(bool).map({True: "SPAC", False: ""}),
+    ]
+    section = pd.concat(sections, axis=1).apply(lambda row: "|".join(v for v in row if v), axis=1)
+    out = pd.DataFrame({
+        "date": day,
+        "symbol": raw["symbol"].astype(str).str.strip().to_numpy(),
+        "security_group": raw["security_group_code"].astype(str).map(
+            lambda code: "주권" if code == "01" else f"ls:{code}"
+        ).to_numpy(),
+        "security_kind": raw["is_common_code"].astype(bool).map({True: "보통주", False: "기타"}).to_numpy(),
+        "section_type": section.to_numpy(),
+        "is_screenable": raw["is_screenable"].astype(bool).to_numpy(),
+    })
+    return out[list(SECURITY_CLASSIFICATION_COLUMNS)]
+
+
 def run_security_classification_ingest(
     trade_dates: Sequence[pd.Timestamp],
     *,
@@ -180,10 +215,19 @@ def run_security_classification_ingest(
         krx_api_key=settings.KRX_OPENAPI_KEY,
     )
     frames: list[pd.DataFrame] = []
+    krx_dates: list[pd.Timestamp] = []
+    run_day = pd.Timestamp.now(tz="Asia/Seoul").tz_localize(None).date()
     for d in dates:
-        frame = fetch_security_classification(d, cfg)
+        if broker_source_active(d.date(), run_day):
+            frame = classification_from_broker(d)
+            source = "broker"
+        else:
+            frame = fetch_security_classification(d, cfg)
+            source = "krx"
+            krx_dates.append(d)
+        logger.info("[DATA] stage=security_classification_source date=%s source=%s", d.date(), source)
         if frame.empty:
-            raise RuntimeError(f"KRX classification missing for price-confirmed date {d.date()}")
+            raise RuntimeError(f"{source} classification missing for price-confirmed date {d.date()}")
         frames.append(frame)
     batch = pd.concat(frames, ignore_index=True)
     section = batch["section_type"].astype(str)
@@ -201,7 +245,8 @@ def run_security_classification_ingest(
     out_path.parent.mkdir(parents=True, exist_ok=True)
     write_altdata_panel_parquet(merged, out_path)
     for d, frame in zip(dates, frames, strict=True):
-        _compare_broker_classification(d, frame)
+        if d in krx_dates:
+            _compare_broker_classification(d, frame)
     logger.info(
         "[DATA] stage=security_classification_ingest dates=%s n_fetched=%d n_written=%d n_admin=%d n_alert=%d n_spac=%d n_non_common=%d",
         [d.strftime("%Y-%m-%d") for d in dates],

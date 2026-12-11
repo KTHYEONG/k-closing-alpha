@@ -1,0 +1,12 @@
+[Unit]
+Description=KCA broker daily KRX validation (Mon-Fri 10:40 and 13:10 KST)
+
+[Timer]
+OnCalendar=Mon..Fri 10:40:00 Asia/Seoul
+OnCalendar=Mon..Fri 13:10:00 Asia/Seoul
+AccuracySec=1s
+Persistent=false
+Unit=kca-broker-validation.service
+
+[Install]
+WantedBy=timers.target

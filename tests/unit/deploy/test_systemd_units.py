@@ -40,6 +40,7 @@ def test_every_timer_file_uses_h_specifier_in_its_service() -> None:
         "kca-postclose-snapshot.service",
         "kca-broker-panel.service",
         "kca-broker-volume.service",
+        "kca-broker-validation.service",
         "kca-broker-classification.service",
         "kca-market-context.service",
         "kca-sector-minute.service",

@@ -334,3 +334,89 @@ def test_classification_ingest_unchanged_by_compare_failure(tmp_path):
         results[label] = (out, pd.read_parquet(target))
     assert results["failing"][0] == results["absent"][0]
     pd.testing.assert_frame_equal(results["failing"][1], results["absent"][1])
+
+
+@pytest.fixture
+def isolated_history(monkeypatch, tmp_path):
+    from types import SimpleNamespace
+
+    from src.data import research_store
+
+    monkeypatch.setattr(research_store, "settings", SimpleNamespace(HISTORY_DIR=tmp_path / "history"))
+    return research_store
+
+
+def _broker_classification_day(research_store, iso: str) -> None:
+    from src.daily.broker_classification import BROKER_CLASSIFICATION_DATASET
+
+    rows = [
+        {"date": pd.Timestamp(iso), "symbol": "005930", "market": "KOSPI", "security_group_code": "01",
+         "spac": False, "etf_code": "0", "is_common_code": True, "designated_admin": False,
+         "designated_caution": False, "is_screenable": True, "run_id": "r", "received_at": pd.Timestamp(iso)},
+        {"date": pd.Timestamp(iso), "symbol": "000020", "market": "KOSDAQ", "security_group_code": "01",
+         "spac": False, "etf_code": "0", "is_common_code": True, "designated_admin": True,
+         "designated_caution": False, "is_screenable": False, "run_id": "r", "received_at": pd.Timestamp(iso)},
+        {"date": pd.Timestamp(iso), "symbol": "123457", "market": "KOSDAQ", "security_group_code": "01",
+         "spac": True, "etf_code": "0", "is_common_code": False, "designated_admin": False,
+         "designated_caution": True, "is_screenable": False, "run_id": "r", "received_at": pd.Timestamp(iso)},
+    ]
+    research_store.write_research_partition(pd.DataFrame(rows), BROKER_CLASSIFICATION_DATASET, iso, overwrite=False)
+
+
+def test_classification_from_broker_mapping(isolated_history):
+    from src.daily.security_classification import SECURITY_CLASSIFICATION_COLUMNS, classification_from_broker
+
+    # Given: one broker snapshot with a common stock, a designated-admin KOSDAQ common and a SPAC/caution row
+    _broker_classification_day(isolated_history, "2026-12-15")
+
+    # When
+    out = classification_from_broker(pd.Timestamp("2026-12-15"))
+
+    # Then: columns follow the KRX schema and the KRX verdict vocabulary
+    assert list(out.columns) == list(SECURITY_CLASSIFICATION_COLUMNS)
+    by_symbol = out.set_index("symbol")
+    assert by_symbol.loc["005930", "security_group"] == "주권"
+    assert by_symbol.loc["005930", "security_kind"] == "보통주"
+    assert by_symbol.loc["005930", "is_screenable"]
+    assert by_symbol.loc["000020", "section_type"] == "관리종목"
+    assert not by_symbol.loc["000020", "is_screenable"]
+    assert by_symbol.loc["123457", "section_type"] == "투자주의환기|SPAC"
+    assert by_symbol.loc["123457", "security_kind"] == "기타"
+
+
+@pytest.mark.usefixtures("isolated_history")
+def test_classification_from_broker_absent_partition_is_empty():
+    from src.daily.security_classification import classification_from_broker
+
+    assert classification_from_broker(pd.Timestamp("2026-12-16")).empty
+
+
+def test_active_date_uses_broker_no_krx(monkeypatch, tmp_path, isolated_history):
+    import src.daily.broker_rows as broker_rows
+    from src.config.broker_source import BROKER_KRX_VALIDATION_DATASET
+    # Given: the broker source is active for 2026-09-18 by a passing validation; the broker snapshot exists
+    monkeypatch.setattr(broker_rows, "BROKER_PRICE_SOURCE_FIRST_DATE", pd.Timestamp("2026-09-01").date())
+    isolated_history.write_research_partition(
+        pd.DataFrame([{"date": pd.Timestamp("2026-09-07"), "verdict": "PASS", "reasons": ""}]),
+        BROKER_KRX_VALIDATION_DATASET,
+        "2026-09-07",
+        overwrite=False,
+    )
+    _broker_classification_day(isolated_history, "2026-09-18")
+    target = tmp_path / "security_classification.parquet"
+    calls: list[str] = []
+
+    def _krx(*args, **kwargs):
+        calls.append("krx")
+        return pd.DataFrame()
+
+    monkeypatch.setattr("src.daily.security_classification.fetch_security_classification", _krx)
+
+    # When
+    out = run_security_classification_ingest([pd.Timestamp("2026-09-18")], path=target, krx_cfg=_cfg())
+
+    # Then: KRX is never fetched and the panel is written from the broker snapshot
+    assert calls == []
+    assert out["n_fetched"] == 3
+    stored = pd.read_parquet(target).set_index("symbol")
+    assert bool(stored.loc["005930", "is_screenable"]) is True

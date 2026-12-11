@@ -14,6 +14,7 @@ from src.data.partition_eviction import require_writable
 
 RESEARCH_DIR_NAME: str = "research"
 _DATASET_RE = re.compile(r"^[a-z][a-z0-9_]*$")
+_LAYOUT_PROBE_DATE: str = "2000-01-01"
 
 
 def research_partition_path(dataset: str, snapshot_date: str) -> Path:
@@ -58,3 +59,23 @@ def read_research_partition(dataset: str, snapshot_date: str) -> pd.DataFrame:
         FileNotFoundError: The partition does not exist.
     """
     return pd.read_parquet(research_partition_path(dataset, snapshot_date))
+
+
+def list_research_partition_dates(dataset: str) -> list[str]:
+    """Return the ascending ISO dates of the existing partitions of one dataset; empty when none exist.
+
+    Raises:
+        ValueError: The dataset name is not a lowercase identifier.
+    """
+    dataset_dir = research_partition_path(dataset, _LAYOUT_PROBE_DATE).parents[1]
+    if not dataset_dir.is_dir():
+        return []
+    dates: list[str] = []
+    for path in dataset_dir.glob("*/*.parquet"):
+        try:
+            canonical = date.fromisoformat(path.stem).isoformat()
+        except ValueError:
+            continue
+        if canonical == path.stem:
+            dates.append(canonical)
+    return sorted(dates)

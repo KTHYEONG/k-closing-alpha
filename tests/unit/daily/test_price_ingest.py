@@ -2132,26 +2132,138 @@ def _isolated_research_root(monkeypatch, tmp_path):
     monkeypatch.setattr(research_store, "settings", SimpleNamespace(HISTORY_DIR=tmp_path / "history"))
 
 
-def test_ingest_unchanged_by_compare_failure(monkeypatch, tmp_path) -> None:
-    # Given: the same KRX days ingested twice; the first run's compare hook raises OSError
-    import src.daily.price_ingest as ingest_mod
 
-    published = {"2026-09-08", "2026-09-09", "2026-09-10"}
-    real_compare = ingest_mod.compare_with_krx
-    reports, panels = [], []
-    for label, failing in (("failing", True), ("clean", False)):
-        path = tmp_path / f"ph_{label}.parquet"
-        mod, days, _calls = _orchestrate_fakes(monkeypatch, published)
-        monkeypatch.setattr(mod, "compare_with_krx", real_compare)
-        if failing:
-            def _boom(*args, **kwargs):
-                raise OSError("compare unavailable")
 
-            monkeypatch.setattr(mod, "compare_with_krx", _boom)
-        _write_panel(path, _panel_rows("000001", [days["2026-09-07"], days["2026-09-08"], days["2026-09-09"]], [10000.0] * 3))
-        # When
-        reports.append(asyncio.run(mod.run_price_ingest(today=pd.Timestamp("2026-09-11"), path=path, krx_cfg=object(), kis=FakeKis(), kiwoom=FakeKiwoom())))
-        panels.append(pd.read_parquet(path))
-    # Then: the ingest report and the written panel are identical with or without the compare failure
-    assert reports[0] == reports[1]
-    pd.testing.assert_frame_equal(panels[0], panels[1])
+def _broker_day(iso: str, rows: list[tuple[str, float, float, float]]) -> None:
+    """Write one broker day: rows of (symbol, close, prev_close, volume); OHL equal to close (traded)."""
+    from src.daily.broker_panel import BROKER_PANEL_DATASET, BROKER_VOLUME_DATASET
+
+    day = pd.Timestamp(iso)
+    panel = pd.DataFrame([{
+        "date": day, "symbol": sym, "market": "KOSPI", "open": c, "high": c, "low": c, "close": c,
+        "prev_close": p, "market_cap_100m": 1000.0, "panel_status": "CONFIRMED", "base_agree": True,
+    } for sym, c, p, _v in rows])
+    volume = pd.DataFrame([{"date": day, "symbol": sym, "volume": v, "trade_value_100m": 50.0} for sym, _c, _p, v in rows])
+    research_store.write_research_partition(panel, BROKER_PANEL_DATASET, iso, overwrite=False)
+    research_store.write_research_partition(volume, BROKER_VOLUME_DATASET, iso, overwrite=False)
+
+
+def _validation(iso: str, verdict: str) -> None:
+    from src.config.broker_source import BROKER_KRX_VALIDATION_DATASET
+
+    frame = pd.DataFrame([{"date": pd.Timestamp(iso), "verdict": verdict, "reasons": ""}])
+    research_store.write_research_partition(frame, BROKER_KRX_VALIDATION_DATASET, iso, overwrite=False)
+
+
+@pytest.fixture
+def _broker_from_september(monkeypatch):
+    from datetime import date
+
+    import src.daily.broker_rows as broker_rows
+
+    monkeypatch.setattr(broker_rows, "BROKER_PRICE_SOURCE_FIRST_DATE", date(2026, 9, 1))
+
+
+@pytest.mark.usefixtures("_broker_from_september")
+def test_broker_date_uses_broker_rows_no_krx(monkeypatch, tmp_path) -> None:
+    # Given: the latest validation passed; the panel ends 09-07; broker captures exist for 09-08..09-10
+    import src.daily.price_ingest as mod
+
+    _validation("2026-09-07", "PASS")
+    for iso, close in (("2026-09-08", 10100.0), ("2026-09-09", 10200.0), ("2026-09-10", 10300.0)):
+        _broker_day(iso, [("000001", close, close - 100.0, 1200.0)])
+    _mod, days, calls = _orchestrate_fakes(monkeypatch, set())
+    path = tmp_path / "ph.parquet"
+    _write_panel(path, _panel_rows("000001", [days["2026-09-07"]], [10000.0], volume=1000.0))
+
+    # When
+    report = asyncio.run(mod.run_price_ingest(today=pd.Timestamp("2026-09-11"), path=path, krx_cfg=object(), kis=FakeKis(), kiwoom=FakeKiwoom()))
+
+    # Then: KRX is never called and the broker rows are appended
+    assert calls == []
+    assert report.ingested_dates == ["2026-09-08", "2026-09-09", "2026-09-10"]
+    assert report.sources == {"2026-09-08": "broker", "2026-09-09": "broker", "2026-09-10": "broker"}
+    out = pd.read_parquet(path)
+    assert out.loc[out["date"] == pd.Timestamp("2026-09-10"), "close"].tolist() == [10300.0]
+
+
+@pytest.mark.usefixtures("_broker_from_september")
+def test_broker_rows_absent_is_unpublished(monkeypatch, tmp_path) -> None:
+    # Given: broker active by validation, but no broker partitions for the new dates
+    import src.daily.price_ingest as mod
+
+    _validation("2026-09-07", "PASS")
+    mod, days, calls = _orchestrate_fakes(monkeypatch, {"2026-09-08"})
+    monkeypatch.setattr(mod, "resolve_session_day", _standard_session_day)
+    path = tmp_path / "ph.parquet"
+    _write_panel(path, _panel_rows("000001", [days["2026-09-07"]], [10000.0], volume=1000.0))
+    outcomes: list[tuple[str, dict]] = []
+
+    # When: before the stale-alert time, then after it
+    early = asyncio.run(mod.run_price_ingest(today=pd.Timestamp("2026-09-11 10:00"), path=path, krx_cfg=object(), kis=FakeKis(), kiwoom=FakeKiwoom(), on_outcome=lambda o, **kw: outcomes.append((o, kw))))
+    late = asyncio.run(mod.run_price_ingest(today=pd.Timestamp("2026-09-11 12:00"), path=path, krx_cfg=object(), kis=FakeKis(), kiwoom=FakeKiwoom(), on_outcome=lambda o, **kw: outcomes.append((o, kw))))
+
+    # Then: no KRX call, nothing appended, and the stale semantics are unchanged
+    assert calls == []
+    assert early.ingested_dates == [] and late.ingested_dates == []
+    assert late.stale_panel is True
+    assert outcomes[-1][0] == "DEGRADED" and outcomes[-1][1]["reason"] == "stale_panel"
+
+
+@pytest.mark.usefixtures("_broker_from_september")
+def test_inactive_validation_uses_krx(monkeypatch, tmp_path) -> None:
+    # Given: the latest validation failed, so the broker source is inactive
+    import src.daily.price_ingest as mod
+
+    _validation("2026-09-07", "FAIL")
+    _broker_day("2026-09-08", [("000001", 10100.0, 10000.0, 1200.0)])
+    published = {"2026-09-08"}
+    _mod, days, calls = _orchestrate_fakes(monkeypatch, published)
+    path = tmp_path / "ph.parquet"
+    _write_panel(path, _panel_rows("000001", [days["2026-09-07"]], [9000.0], volume=1000.0))
+
+    # When
+    report = asyncio.run(mod.run_price_ingest(today=pd.Timestamp("2026-09-11"), path=path, krx_cfg=object(), kis=FakeKis(), kiwoom=FakeKiwoom()))
+
+    # Then: KRX is fetched as before and the source is recorded as krx
+    assert calls == ["2026-09-08", "2026-09-09"]
+    assert report.sources == {"2026-09-08": "krx"}
+
+
+@pytest.mark.usefixtures("_broker_from_september")
+def test_broker_base_back_adjusts_like_krx(monkeypatch, tmp_path) -> None:
+    # Given: stored close 1000 on 09-07; the broker base for 09-08 is 500 (a 2-for-1 event, both vendors agree)
+    import src.daily.price_ingest as mod
+
+    _validation("2026-09-07", "PASS")
+    _broker_day("2026-09-08", [("000001", 500.0, 500.0, 1200.0)])
+    _mod, days, _calls = _orchestrate_fakes(monkeypatch, set())
+    path = tmp_path / "ph.parquet"
+    _write_panel(path, _panel_rows("000001", [days["2026-09-04"], days["2026-09-07"]], [1000.0, 1000.0], volume=1000.0))
+
+    # When
+    report = asyncio.run(mod.run_price_ingest(today=pd.Timestamp("2026-09-08"), path=path, krx_cfg=object(), kis=FakeKis(), kiwoom=FakeKiwoom()))
+
+    # Then: the stored history is back-adjusted by 0.5 and one corporate event is recorded
+    out = pd.read_parquet(path)
+    out["date"] = pd.to_datetime(out["date"])
+    assert out.loc[out["date"] == pd.Timestamp("2026-09-07"), "close"].tolist() == [500.0]
+    assert report.n_corporate_events == 1
+
+
+@pytest.mark.usefixtures("_broker_from_september")
+def test_broker_row_ratio_guard_applies(monkeypatch, tmp_path) -> None:
+    # Given: the prior day has two symbols but the broker day has only one eligible row (ratio 0.5)
+    import src.daily.price_ingest as mod
+    from src.daily.price_ingest import KrxIntegrityError
+
+    _validation("2026-09-07", "PASS")
+    _broker_day("2026-09-08", [("000001", 10100.0, 10000.0, 1200.0)])
+    _mod, days, _calls = _orchestrate_fakes(monkeypatch, set())
+    path = tmp_path / "ph.parquet"
+    _write_panel(path, _panel_rows("000001", [days["2026-09-07"]], [10000.0], volume=1000.0)
+                 + _panel_rows("000002", [days["2026-09-07"]], [20000.0], volume=1000.0))
+
+    # When / Then: the same continuity guard that protects KRX rejects the broker day
+    with pytest.raises(KrxIntegrityError, match="row_ratio"):
+        asyncio.run(mod.run_price_ingest(today=pd.Timestamp("2026-09-08"), path=path, krx_cfg=object(), kis=FakeKis(), kiwoom=FakeKiwoom()))
