@@ -66,6 +66,8 @@ LOOSE_EXCLUDES: tuple[str, ...] = (
     *(f"/{relfile}" for relfile in OPS_LOG_ORPHAN_RELFILES),
 )
 LOOSE_RCLONE_FLAGS: tuple[str, ...] = ("--transfers", "4", "--checkers", "8")
+# One recursive remote listing instead of a per-directory walk; or-vps 2026-12-12 A/B: identical listing, 8s vs 11s.
+LOOSE_LISTING_FLAGS: tuple[str, ...] = ("--fast-list",)
 BACKUP_SLOT_KST: time = time(22, 15)
 BACKUP_SLOT_WEEKDAYS: frozenset[int] = frozenset(range(7))
 REPORT_RELPATH: str = "offsite/last_run.json"
@@ -334,6 +336,7 @@ def loose_copy_command(
         "--backup-dir",
         f"{BACKUP_REMOTE_BASE}/_deleted/{subtree}/{snapshot_day}",
         *LOOSE_RCLONE_FLAGS,
+        *LOOSE_LISTING_FLAGS,
     ]
     if subtree == "data":
         for pattern in (*LOOSE_EXCLUDES, *extra_excludes):
@@ -643,7 +646,6 @@ def _run_offsite_backup_inner(
 
     from src.tools.core_snapshot import CorePanelStat, collect_core_stats, validate_core_panels
 
-    current_stats = collect_core_stats(project_root)
     raw_previous = _load_previous_core_panels(capture_root)
     previous_stats = [
         CorePanelStat(
@@ -652,10 +654,13 @@ def _run_offsite_backup_inner(
             bytes=int(item.get("bytes", 0)),
             rows=None if item.get("rows") is None else int(item["rows"]),
             max_date=str(item.get("max_date", "")),
+            mtime_ns=None if item.get("mtime_ns") is None else int(item["mtime_ns"]),
         )
         for item in raw_previous
         if isinstance(item.get("relpath"), str)
     ]
+    # Unchanged (bytes, mtime_ns) reuse last night's fingerprint; the weekly core snapshot rehashes everything.
+    current_stats = collect_core_stats(project_root, previous_stats)
     core_issues = validate_core_panels(current_stats, previous_stats, accepted_missing=accepted_missing)
     if core_issues:
         steps["core_panels"] = {"status": "failed", "issues": core_issues}
@@ -720,15 +725,15 @@ def _run_offsite_backup_inner(
     status = "ok" if all(step.get("status") in ("ok", "deferred") for step in steps.values()) else "failed"
     finished_at = datetime.now(UTC).isoformat()
     if core_issues:
-        persisted_panels = [{"relpath": e.relpath, "sha256": e.sha256, "bytes": e.bytes, "rows": e.rows, "max_date": e.max_date} for e in previous_stats] if raw_previous else None
+        persisted_panels = [{"relpath": e.relpath, "sha256": e.sha256, "bytes": e.bytes, "rows": e.rows, "max_date": e.max_date, "mtime_ns": e.mtime_ns} for e in previous_stats] if raw_previous else None
         if persisted_panels is None:
             persisted_panels = [
-                {"relpath": e.relpath, "sha256": e.sha256, "bytes": e.bytes, "rows": e.rows, "max_date": e.max_date}
+                {"relpath": e.relpath, "sha256": e.sha256, "bytes": e.bytes, "rows": e.rows, "max_date": e.max_date, "mtime_ns": e.mtime_ns}
                 for e in current_stats
             ]
     else:
         persisted_panels = [
-            {"relpath": e.relpath, "sha256": e.sha256, "bytes": e.bytes, "rows": e.rows, "max_date": e.max_date}
+            {"relpath": e.relpath, "sha256": e.sha256, "bytes": e.bytes, "rows": e.rows, "max_date": e.max_date, "mtime_ns": e.mtime_ns}
             for e in current_stats
         ]
     run_report = BackupRunReport(

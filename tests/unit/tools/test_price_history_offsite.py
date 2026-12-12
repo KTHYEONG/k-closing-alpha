@@ -253,12 +253,67 @@ def test_failed_rebuild_check_forces_rebase_then_raises(tmp_path: Path, monkeypa
     module.export_offsite_form(_write(_panel(SYMBOLS, DAYS), tmp_path / "v1.parquet"), form)
     source = _write(_panel(SYMBOLS, DAYS[:-1]), tmp_path / "v2.parquet")
     verdicts = iter([False, True])
-    monkeypatch.setattr(module, "_rebuilds_rows", lambda out_dir, rows: next(verdicts))
+    monkeypatch.setattr(module, "_rebuilds_rows", lambda out_dir, rows, base_hashes=None: next(verdicts))
 
     # When the patch form fails the check once / Then the export rebases
     assert module.export_offsite_form(source, form, rebase_ratio=0.9).rebased
 
     # When even a fresh base fails / Then the export raises
-    monkeypatch.setattr(module, "_rebuilds_rows", lambda out_dir, rows: False)
+    # (a changed source: an already proven source is a no-op that never reaches the check)
+    changed = _write(_panel(SYMBOLS, DAYS[:-2]), tmp_path / "v3.parquet")
+    monkeypatch.setattr(module, "_rebuilds_rows", lambda out_dir, rows, base_hashes=None: False)
     with pytest.raises(ValueError, match="does not rebuild"):
-        module.export_offsite_form(source, form, rebase_ratio=0.9)
+        module.export_offsite_form(changed, form, rebase_ratio=0.9)
+
+
+def test_unchanged_source_is_a_no_op_without_loading_the_monolith(tmp_path: Path, monkeypatch) -> None:
+    import src.tools.price_history_offsite as mod
+
+    source = _write(_panel(SYMBOLS, DAYS), tmp_path / "ph.parquet")
+    out = tmp_path / "form"
+    first = mod.export_offsite_form(source, out, rebase_ratio=1.0)
+
+    def _no_read(*_a, **_k):
+        raise AssertionError("monolith must not be read for an already proven source")
+
+    monkeypatch.setattr(mod.pd, "read_parquet", _no_read)
+    again = mod.export_offsite_form(source, out, rebase_ratio=1.0)
+
+    assert again.written == () and again.removed == () and again.rebased is False
+    assert (again.files, again.rows, again.source_sha256) == (first.files, first.rows, first.source_sha256)
+    assert (again.patch_rows, again.delete_rows) == (first.patch_rows, first.delete_rows)
+
+
+def test_unchanged_source_with_a_truncated_file_is_re_exported(tmp_path: Path) -> None:
+    from src.tools.price_history_offsite import export_offsite_form, read_manifest, rebuild_frame
+
+    source = _write(_panel(SYMBOLS, DAYS), tmp_path / "ph.parquet")
+    out = tmp_path / "form"
+    export_offsite_form(source, out, rebase_ratio=1.0)
+    victim = out / read_manifest(out).files[0].relpath
+    victim.write_bytes(victim.read_bytes()[:-7])
+
+    report = export_offsite_form(source, out, rebase_ratio=1.0)
+
+    assert report.written
+    pd.testing.assert_frame_equal(
+        rebuild_frame(out).sort_values(["symbol", "date"]).reset_index(drop=True),
+        pd.read_parquet(source).sort_values(["symbol", "date"]).reset_index(drop=True),
+        check_dtype=False, check_categorical=False,
+    )
+
+
+def test_patch_path_reads_each_base_file_once(tmp_path: Path, monkeypatch) -> None:
+    import src.tools.price_history_offsite as mod
+
+    out = tmp_path / "form"
+    mod.export_offsite_form(_write(_panel(SYMBOLS, DAYS), tmp_path / "a.parquet"), out, rebase_ratio=1.0)
+    grown = _write(_panel(SYMBOLS, pd.bdate_range(DAYS[0], DAYS[-1] + pd.offsets.BDay(1))), tmp_path / "b.parquet")
+    loads: list[str] = []
+    real_load = mod._load
+    monkeypatch.setattr(mod, "_load", lambda out_dir, entry: loads.append(entry.kind) or real_load(out_dir, entry))
+
+    report = mod.export_offsite_form(grown, out, rebase_ratio=1.0)
+
+    assert report.rebased is False and report.patch_rows == len(SYMBOLS)
+    assert loads.count("base") == sum(1 for f in mod.read_manifest(out).files if f.kind == "base")

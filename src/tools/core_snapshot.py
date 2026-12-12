@@ -11,7 +11,9 @@ from collections.abc import Callable, Sequence
 from dataclasses import asdict, dataclass
 from datetime import date
 from pathlib import Path
+from typing import Any
 
+import pandas as pd
 import pyarrow.parquet as pq
 
 from src.config.base import RANK_POOL_PARQUET_NAME, TOPK_DECISIONS_PARQUET_NAME
@@ -75,6 +77,7 @@ class CorePanelStat:
         bytes: File size.
         rows: Parquet row count, or None for non-parquet files.
         max_date: Max of the date column for dated panels ("" otherwise).
+        mtime_ns: Modification time the fingerprint was taken at; None when unknown (older reports).
     """
 
     relpath: str
@@ -82,6 +85,7 @@ class CorePanelStat:
     bytes: int
     rows: int | None
     max_date: str
+    mtime_ns: int | None = None
 
 
 def is_tracked_core_relpath(relpath: str) -> bool:
@@ -134,48 +138,84 @@ def core_panel_paths(project_root: Path) -> tuple[Path, ...]:
     return tuple(paths)
 
 
-def _stat_one(abs_path: Path, rel: str) -> CorePanelStat | None:
+def _footer_max_date(parquet: pq.ParquetFile) -> str | None:
+    """Max of the first present date column from row-group statistics; None when statistics cannot answer."""
+    metadata = parquet.metadata
+    if metadata.num_rows == 0:
+        return ""
+    paths = [metadata.schema.column(i).path for i in range(metadata.num_columns)]
+    for column in _DATE_COLUMNS:
+        if column not in paths:
+            continue
+        index = paths.index(column)
+        peaks: list[Any] = []
+        for group in range(metadata.num_row_groups):
+            stats = metadata.row_group(group).column(index).statistics
+            if stats is None or not stats.has_min_max:
+                return None
+            peaks.append(stats.max)
+        try:
+            return str(max(pd.Timestamp(peak) for peak in peaks).date().isoformat())
+        except (TypeError, ValueError):
+            return None
+    return ""
+
+
+def _read_max_date(abs_path: Path) -> str:
+    for column in _DATE_COLUMNS:
+        try:
+            values = pd.read_parquet(abs_path, columns=[column])[column]
+            return str(pd.Timestamp(values.max()).date().isoformat())
+        except Exception as exc:  # noqa: BLE001 - try next candidate date column
+            logger.debug("[SYS] stage=core_snapshot date_column=%s skipped: %s", column, exc)
+            continue
+    return ""
+
+
+def _stat_one(abs_path: Path, rel: str, previous: CorePanelStat | None = None) -> CorePanelStat | None:
     if not abs_path.exists() or abs_path.is_symlink() or not abs_path.is_file():
         return None
     try:
-        size = abs_path.stat().st_size
+        st = abs_path.stat()
+        size, mtime_ns = st.st_size, st.st_mtime_ns
+        if (
+            previous is not None
+            and previous.sha256
+            and previous.bytes == size
+            and previous.mtime_ns is not None
+            and previous.mtime_ns == mtime_ns
+        ):
+            return previous
         sha = _sha256_file(abs_path)
     except OSError:  # pragma: no cover - transient stat race
         return CorePanelStat(relpath=rel, sha256="", bytes=0, rows=None, max_date="")
     if abs_path.suffix != ".parquet":
-        return CorePanelStat(relpath=rel, sha256=sha, bytes=size, rows=None, max_date="")
+        return CorePanelStat(relpath=rel, sha256=sha, bytes=size, rows=None, max_date="", mtime_ns=mtime_ns)
     try:
-        rows = int(pq.ParquetFile(str(abs_path)).metadata.num_rows)
+        parquet = pq.ParquetFile(str(abs_path))
+        rows = int(parquet.metadata.num_rows)
+        footer_max = _footer_max_date(parquet)
     except Exception:
         return CorePanelStat(relpath=rel, sha256="", bytes=size, rows=None, max_date="")
-    max_date = ""
-    for column in _DATE_COLUMNS:
-        try:
-            import pandas as pd
-
-            values = pd.read_parquet(abs_path, columns=[column])[column]
-            if len(values) == 0:
-                max_date = ""
-                break
-            peak = pd.Timestamp(values.max()).date().isoformat()
-            max_date = str(peak)
-            break
-        except Exception as exc:  # noqa: BLE001 - try next candidate date column
-            logger.debug("[SYS] stage=core_snapshot date_column=%s skipped: %s", column, exc)
-            continue
-    return CorePanelStat(relpath=rel, sha256=sha, bytes=size, rows=rows, max_date=max_date)
+    max_date = footer_max if footer_max is not None else _read_max_date(abs_path)
+    return CorePanelStat(relpath=rel, sha256=sha, bytes=size, rows=rows, max_date=max_date, mtime_ns=mtime_ns)
 
 
-def collect_core_stats(project_root: Path) -> list[CorePanelStat]:
-    """Stat every core panel; missing files are omitted for missing detection."""
+def collect_core_stats(project_root: Path, previous: Sequence[CorePanelStat] = ()) -> list[CorePanelStat]:
+    """Stat every core panel; missing files are omitted for missing detection.
+
+    A previous fingerprint whose (bytes, mtime_ns) still match is reused without rehashing; pass no
+    previous stats to force a full content hash (the weekly core snapshot does).
+    """
     root = Path(project_root)
+    prior = {entry.relpath: entry for entry in previous}
     stats: list[CorePanelStat] = []
     for abs_path in core_panel_paths(root):
         try:
             rel = abs_path.relative_to(root).as_posix()
         except ValueError:  # pragma: no cover - defensive absolute-path guard
             continue
-        entry = _stat_one(abs_path, rel)
+        entry = _stat_one(abs_path, rel, prior.get(rel))
         if entry is None:
             continue
         stats.append(entry)

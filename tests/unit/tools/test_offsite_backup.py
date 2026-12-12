@@ -47,7 +47,8 @@ def test_loose_copy_data_excludes_segment_tiers_and_local_snapshots() -> None:
     assert "/history/price_history_offsite/**" in LOOSE_EXCLUDES
     assert "--transfers" in cmd and "4" in cmd
     assert "sync" not in cmd
-    assert "--fast-list" not in cmd
+    # or-vps 2026-12-12: --fast-list listing of data/history equals the plain walk (10,023 files, same digest).
+    assert "--fast-list" in cmd
     assert not any(part.startswith("--delete") for part in cmd)
 
 

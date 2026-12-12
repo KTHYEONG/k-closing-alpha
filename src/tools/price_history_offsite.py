@@ -231,37 +231,44 @@ def _usable_base(out_dir: Path, columns: list[str]) -> list[OffsiteFile] | None:
     return [f for f in manifest.files if f.kind == KIND_BASE] if list(manifest.columns) == columns else None
 
 
+BaseHashes = list[tuple[np.ndarray, np.ndarray]]
+
+
 def _diff(
     current: pd.DataFrame, cur_index: pd.Index, cur_rows: np.ndarray, out_dir: Path, base: list[OffsiteFile]
-) -> tuple[pd.DataFrame, pd.DataFrame]:
+) -> tuple[pd.DataFrame, pd.DataFrame, BaseHashes]:
     """Rows of current new or changed vs the on-disk base, plus base keys absent from current.
 
     Base files are streamed one at a time so the base is never materialized
-    whole. A key-hash collision can only hide a change; the caller's rebuild
-    check catches it and forces a rebase.
+    whole; their (key, row) hashes are returned so the rebuild check needs no
+    second base read. A key-hash collision can only hide a change; the caller's
+    rebuild check catches it and forces a rebase.
 
     Raises:
         OSError, ValueError: A base file is missing or fails its manifest md5/rows.
     """
     changed = np.ones(len(current), dtype=bool)
     gone: list[pd.DataFrame] = []
+    hashes: BaseHashes = []
     for entry in base:
         part = _load(out_dir, entry)
         keys, rows = _hashes(part)
+        hashes.append((keys, rows))
         pos = cur_index.get_indexer(keys)
         hit = pos >= 0
         same = hit & (cur_rows[np.where(hit, pos, 0)] == rows)
         changed[pos[same]] = False
         gone.append(part.loc[~hit, list(KEY_COLUMNS)])
     deletes = pd.concat(gone, ignore_index=True) if gone else current.iloc[0:0][list(KEY_COLUMNS)]
-    return current.loc[changed], deletes
+    return current.loc[changed], deletes, hashes
 
 
-def _rebuilds_rows(out_dir: Path, cur_rows: np.ndarray) -> bool:
+def _rebuilds_rows(out_dir: Path, cur_rows: np.ndarray, base_hashes: BaseHashes | None = None) -> bool:
     """Whether the listed files rebuild exactly the current rows (equal multiset of full-row hashes).
 
-    Streams one file at a time to bound memory; the exact frame round trip is
-    pinned by unit tests and re-checked by `rebuild_frame` at restore time.
+    Streams one file at a time to bound memory; base_hashes (from `_diff` over the same md5-verified,
+    unchanged base files) replaces re-reading the base. The exact frame round trip is pinned by unit
+    tests and re-checked by `rebuild_frame` at restore time.
     """
     files = read_manifest(out_dir).files
     patch = next(_load(out_dir, f) for f in files if f.kind == KIND_PATCH)
@@ -269,10 +276,11 @@ def _rebuilds_rows(out_dir: Path, cur_rows: np.ndarray) -> bool:
     patch_keys, patch_rows = _hashes(patch)
     dropped = pd.Index(np.concatenate([patch_keys, _hashes(deletes)[0]]))
     kept = [patch_rows]
-    for entry in files:
-        if entry.kind == KIND_BASE:
-            keys, rows = _hashes(_load(out_dir, entry))
-            kept.append(rows[~pd.Index(keys).isin(dropped)])
+    base_iter = base_hashes if base_hashes is not None else (
+        _hashes(_load(out_dir, entry)) for entry in files if entry.kind == KIND_BASE
+    )
+    for keys, rows in base_iter:
+        kept.append(rows[~pd.Index(keys).isin(dropped)])
     rebuilt = np.sort(np.concatenate(kept))
     return len(rebuilt) == len(cur_rows) and bool(np.array_equal(rebuilt, np.sort(cur_rows)))
 
@@ -290,6 +298,32 @@ def _remove_unlisted(out_dir: Path, listed: set[str]) -> tuple[str, ...]:
     return tuple(removed)
 
 
+def _unchanged_report(out_dir: Path, source_sha: str) -> ExportReport | None:
+    """Report for a mirror already proven against this exact source (manifest written only after the
+    rebuild check), when every listed file still matches its recorded size and md5; else None."""
+    try:
+        manifest = read_manifest(out_dir)
+    except (OSError, ValueError):
+        return None
+    if manifest.source_sha256 != source_sha:
+        return None
+    for entry in manifest.files:
+        path = Path(out_dir) / entry.relpath
+        if not path.is_file() or path.stat().st_size != entry.bytes or _md5(path.read_bytes()) != entry.md5:
+            return None
+    by_kind = {f.kind: f for f in manifest.files if f.kind != KIND_BASE}
+    return ExportReport(
+        files=len(manifest.files),
+        written=(),
+        removed=(),
+        rebased=False,
+        patch_rows=by_kind[KIND_PATCH].rows,
+        delete_rows=by_kind[KIND_DELETES].rows,
+        rows=manifest.rows,
+        source_sha256=source_sha,
+    )
+
+
 def export_offsite_form(source: Path, out_dir: Path, *, rebase_ratio: float = REBASE_PATCH_ROW_RATIO) -> ExportReport:
     """Refresh the base + patch mirror of the monolith and prove the files rebuild its rows.
 
@@ -305,6 +339,9 @@ def export_offsite_form(source: Path, out_dir: Path, *, rebase_ratio: float = RE
     """
     source, out_dir = Path(source), Path(out_dir)
     source_sha = sha256_file(source)
+    unchanged = _unchanged_report(out_dir, source_sha)
+    if unchanged is not None:
+        return unchanged
     current = pd.read_parquet(source)
     columns = [str(column) for column in current.columns]
     cur_keys, cur_rows = _hashes(current)
@@ -314,16 +351,17 @@ def export_offsite_form(source: Path, out_dir: Path, *, rebase_ratio: float = RE
     for force_rebase in (False, True):
         rebased = force_rebase or base is None
         patch, deletes = current.iloc[0:0], current.iloc[0:0][list(KEY_COLUMNS)]
+        base_hashes: BaseHashes | None = None
         if not rebased:
             assert base is not None
             try:
-                patch, deletes = _diff(current, cur_index, cur_rows, out_dir, base)
+                patch, deletes, base_hashes = _diff(current, cur_index, cur_rows, out_dir, base)
                 rebased = len(patch) + len(deletes) > rebase_ratio * max(len(current), 1)
             except (OSError, ValueError) as exc:
                 logger.warning("[DATA] stage=price_history_offsite base=UNREADABLE action=rebase reason=%s: %s", type(exc).__name__, exc)
                 rebased = True
         if rebased:
-            patch, deletes = current.iloc[0:0], current.iloc[0:0][list(KEY_COLUMNS)]
+            patch, deletes, base_hashes = current.iloc[0:0], current.iloc[0:0][list(KEY_COLUMNS)], None
             built = base_files(current)
             written += [entry.relpath for entry, payload in built if _publish(out_dir, entry, payload)]
             base = [entry for entry, _payload in built]
@@ -342,7 +380,7 @@ def export_offsite_form(source: Path, out_dir: Path, *, rebase_ratio: float = RE
             "files": [asdict(entry) for entry in listed],
         }
         atomic_write_text(out_dir / MANIFEST_NAME, json.dumps(manifest, sort_keys=True, indent=1), mode=0o644)
-        if _rebuilds_rows(out_dir, cur_rows):
+        if _rebuilds_rows(out_dir, cur_rows, base_hashes):
             removed = _remove_unlisted(out_dir, {entry.relpath for entry in listed})
             return ExportReport(
                 files=len(listed),

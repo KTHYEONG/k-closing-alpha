@@ -5,6 +5,9 @@ import subprocess
 from datetime import date
 from pathlib import Path
 
+import pandas as pd
+import pytest
+
 
 def _write_parquet(path: Path, rows: int, max_date: str) -> None:
     import pandas as pd
@@ -669,3 +672,84 @@ def test_core_snapshot_blob_upload_failure_blocks_snapshot(tmp_path: Path, monke
     with pytest.raises(RuntimeError, match="blob upload failed"):
         run_core_snapshot(tmp_path, today=date(2026, 9, 28), run_fn=_run)
     assert len(copies) == 1  # the snapshot itself is never uploaded without its blobs
+
+
+def _write_dated(path, dates: list[str], *, statistics: bool = True) -> None:
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    table = pa.table({"date": pd.to_datetime(dates), "v": list(range(len(dates)))})
+    pq.write_table(table, path, row_group_size=2, write_statistics=statistics)
+
+
+def test_unchanged_file_reuses_previous_fingerprint_and_changed_file_is_rehashed(tmp_path) -> None:
+    from dataclasses import replace
+
+    from src.tools.core_snapshot import collect_core_stats
+
+    path = tmp_path / "data" / "history" / "price_history.parquet"
+    _write_dated(path, ["2026-09-01", "2026-09-02", "2026-09-03"])
+    fresh = {s.relpath: s for s in collect_core_stats(tmp_path)}["data/history/price_history.parquet"]
+    assert fresh.mtime_ns is not None and fresh.rows == 3 and fresh.max_date == "2026-09-03"
+
+    marker = replace(fresh, sha256="f" * 64)
+    reused = {s.relpath: s for s in collect_core_stats(tmp_path, [marker])}["data/history/price_history.parquet"]
+    assert reused == marker
+
+    _write_dated(path, ["2026-09-01", "2026-09-02", "2026-09-03", "2026-09-04"])
+    import os
+
+    os.utime(path, ns=(marker.mtime_ns + 1_000_000_000, marker.mtime_ns + 1_000_000_000))
+    redone = {s.relpath: s for s in collect_core_stats(tmp_path, [marker])}["data/history/price_history.parquet"]
+    assert redone.sha256 != marker.sha256 and redone.rows == 4 and redone.max_date == "2026-09-04"
+
+
+def test_previous_entry_without_mtime_is_never_reused(tmp_path) -> None:
+    from src.tools.core_snapshot import CorePanelStat, collect_core_stats
+
+    path = tmp_path / "data" / "history" / "price_history.parquet"
+    _write_dated(path, ["2026-09-01"])
+    size = path.stat().st_size
+    legacy = CorePanelStat(relpath="data/history/price_history.parquet", sha256="f" * 64, bytes=size, rows=1, max_date="2026-09-01")
+    got = {s.relpath: s for s in collect_core_stats(tmp_path, [legacy])}["data/history/price_history.parquet"]
+    assert got.sha256 != "f" * 64
+
+
+@pytest.mark.parametrize("statistics", [True, False])
+def test_max_date_from_footer_matches_column_read(tmp_path, statistics) -> None:
+    from src.tools.core_snapshot import collect_core_stats
+
+    path = tmp_path / "data" / "history" / "price_history.parquet"
+    _write_dated(path, ["2026-09-03", "2026-09-01", "2026-09-05", "2026-09-02", "2026-09-04"], statistics=statistics)
+    stat = {s.relpath: s for s in collect_core_stats(tmp_path)}["data/history/price_history.parquet"]
+    assert stat.rows == 5 and stat.max_date == "2026-09-05"
+
+
+def test_empty_dated_panel_has_no_max_date(tmp_path) -> None:
+    from src.tools.core_snapshot import collect_core_stats
+
+    path = tmp_path / "data" / "history" / "price_history.parquet"
+    _write_dated(path, [])
+    stat = {s.relpath: s for s in collect_core_stats(tmp_path)}["data/history/price_history.parquet"]
+    assert stat.rows == 0 and stat.max_date == ""
+
+
+def test_unparseable_date_column_yields_no_max_date(tmp_path) -> None:
+    from src.tools.core_snapshot import collect_core_stats
+
+    path = tmp_path / "data" / "history" / "price_history.parquet"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    pd.DataFrame({"date": ["not-a-date", "zzz"], "v": [1, 2]}).to_parquet(path, index=False)
+    stat = {s.relpath: s for s in collect_core_stats(tmp_path)}["data/history/price_history.parquet"]
+    assert stat.rows == 2 and stat.max_date == "" and stat.sha256
+
+
+def test_undated_panel_has_rows_but_no_max_date(tmp_path) -> None:
+    from src.tools.core_snapshot import collect_core_stats
+
+    path = tmp_path / "data" / "history" / "price_history.parquet"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    pd.DataFrame({"symbol": ["A", "B", "C"]}).to_parquet(path, index=False)
+    stat = {s.relpath: s for s in collect_core_stats(tmp_path)}["data/history/price_history.parquet"]
+    assert stat.rows == 3 and stat.max_date == ""
