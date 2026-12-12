@@ -219,6 +219,14 @@ jobs:
           if ! bash ~/k-closing-alpha/.deploy/wait-host-units-idle-$COMMIT_SHA.sh ~/k-closing-alpha 4200 30; then
             vps_fail host_units_busy
           fi
+          # Host contract C3: after our own gates, wait out other projects' critical windows (absent reader = no-op).
+          vps_stage vps_window_gate
+          if [ -x ~/.local/lib/vps-host/vps_window_gate.py ] || [ -f ~/.local/lib/vps-host/vps_window_gate.py ]; then python3 ~/.local/lib/vps-host/vps_window_gate.py --exclude-project k-closing-alpha --wait --max-wait-s 5400; fi
+          # The cross-project wait can be long: re-check our own blackout and host units before converging.
+          docker run --rm -e TZ=Asia/Seoul ghcr.io/kthyeong/k-closing-alpha:sha-$COMMIT_SHA uv run python -m src.tools.deploy_window --wait
+          if ! bash ~/k-closing-alpha/.deploy/wait-host-units-idle-$COMMIT_SHA.sh ~/k-closing-alpha 4200 30; then
+            vps_fail host_units_busy
+          fi
           vps_stage promote
           vps_promote_latest ghcr.io/kthyeong/k-closing-alpha $COMMIT_SHA
           # 이 커밋은 위 test job이 이미 pytest 전체스위트로 검증했으므로, 호스트 체크아웃과
@@ -230,5 +238,7 @@ jobs:
           git fetch origin $COMMIT_SHA --quiet
           git reset --hard $COMMIT_SHA
           ~/.local/bin/uv run python -m src.tools.code_sync --sha $COMMIT_SHA
+          vps_stage publish_windows
+          ~/.local/bin/uv run python -m src.tools.deploy_window --publish ~/.config/vps-windows/k-closing-alpha.json
           rm -f ~/k-closing-alpha/.deploy/vps-deploy-lib-$COMMIT_SHA.sh ~/k-closing-alpha/.deploy/wait-host-units-idle-$COMMIT_SHA.sh
           EOF

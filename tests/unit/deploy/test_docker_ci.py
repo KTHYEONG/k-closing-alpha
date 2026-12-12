@@ -313,3 +313,23 @@ def test_deploy_workflow_runs_static_checks_before_pytest() -> None:
     assert test_block.index("uv run ruff check") < test_block.index("uv run mypy src")
     assert test_block.index("uv run mypy src") < test_block.index("uv run pytest -q")
     assert "continue-on-error" not in test_block
+
+
+def test_deploy_runs_the_cross_project_window_gate_after_own_gates_and_publishes_windows() -> None:
+    from pathlib import Path
+
+    workflow = Path(".github/workflows/deploy.yml").read_text(encoding="utf-8")
+    gate = (
+        "if [ -x ~/.local/lib/vps-host/vps_window_gate.py ] || [ -f ~/.local/lib/vps-host/vps_window_gate.py ]; "
+        "then python3 ~/.local/lib/vps-host/vps_window_gate.py --exclude-project k-closing-alpha --wait --max-wait-s 5400; fi"
+    )
+    assert workflow.count(gate) == 1
+    own_blackout = workflow.index("vps_stage blackout_wait")
+    own_units = workflow.index("vps_stage host_units_wait")
+    gate_at = workflow.index(gate)
+    converge = workflow.index("vps_stage converge")
+    assert own_blackout < own_units < gate_at < converge
+    recheck = workflow.index("src.tools.deploy_window --wait", gate_at)
+    assert gate_at < recheck < converge
+    publish = workflow.index("src.tools.deploy_window --publish ~/.config/vps-windows/k-closing-alpha.json")
+    assert workflow.index("src.tools.code_sync --sha") < publish

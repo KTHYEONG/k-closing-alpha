@@ -178,3 +178,34 @@ def test_main_wait_heartbeats_until_blackout_ends(monkeypatch, caplog) -> None:
     assert sleeps == [60]
     assert any("stage=deploy_window status=WAIT" in rec.message for rec in caplog.records)
     assert any("stage=deploy_window status=CLEAR" in rec.message for rec in caplog.records)
+
+
+def test_windows_document_covers_every_blackout_minute(tmp_path) -> None:
+    import json
+    from datetime import time as clock_time
+
+    from src.tools import deploy_window as dw
+
+    doc = dw.windows_document(((clock_time(8, 30), clock_time(9, 40)), (clock_time(15, 10, 30), clock_time(15, 43, 1))))
+    assert doc == {
+        "project": "k-closing-alpha",
+        "windows": [
+            {"name": "preopen_exit", "tz": "Asia/Seoul", "days": "weekdays", "start": "08:30", "end": "09:40"},
+            {"name": "closing_decision", "tz": "Asia/Seoul", "days": "weekdays", "start": "15:10", "end": "15:44"},
+        ],
+    }
+    target = tmp_path / "nested" / "k-closing-alpha.json"
+    assert dw.main(["--publish", str(target)]) == 0
+    published = json.loads(target.read_text(encoding="utf-8"))
+    assert published == dw.windows_document()
+    for window in published["windows"]:
+        assert window["start"] < window["end"]
+
+
+def test_windows_document_rejects_unnamed_windows() -> None:
+    import pytest
+
+    from src.tools import deploy_window as dw
+
+    with pytest.raises(ValueError, match="expected 2 blackout windows"):
+        dw.windows_document(())

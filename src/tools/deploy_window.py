@@ -3,14 +3,18 @@
 from __future__ import annotations
 
 import argparse
+import json
 import logging
 import time
 from collections.abc import Sequence
 from datetime import datetime, timedelta
 from datetime import time as clock_time
+from pathlib import Path
+from typing import Any
 from zoneinfo import ZoneInfo
 
 from src.config import market_session as _session
+from src.data.io_utils import atomic_write_text
 from src.utils.cli_logging import CLI_LOG_FORMAT_TIMESTAMPED, configure_cli_logging
 
 logger = logging.getLogger(__name__)
@@ -18,6 +22,10 @@ logger = logging.getLogger(__name__)
 DEPLOY_BLACKOUT_GUARD_MINUTES: int = 10
 DEPLOY_BLACKOUT_PREOPEN_LEAD_MINUTES: int = 30
 DEPLOY_WAIT_HEARTBEAT_SECONDS: int = 60
+# Host contract C3: each repo publishes its own critical windows for other repos' deploy gates.
+VPS_WINDOWS_PROJECT: str = "k-closing-alpha"
+VPS_WINDOWS_PATH: Path = Path.home() / ".config" / "vps-windows" / f"{VPS_WINDOWS_PROJECT}.json"
+_WINDOW_NAMES: tuple[str, ...] = ("preopen_exit", "closing_decision")
 
 _SEOUL = ZoneInfo("Asia/Seoul")
 _MINUTES_PER_DAY: int = 24 * 60
@@ -94,20 +102,63 @@ def blackout_remaining(
     return timedelta(0)
 
 
+def _hhmm_floor(value: clock_time) -> str:
+    return f"{value.hour:02d}:{value.minute:02d}"
+
+
+def _hhmm_ceil(value: clock_time) -> str:
+    total = value.hour * 60 + value.minute + (1 if (value.second or value.microsecond) else 0)
+    total %= _MINUTES_PER_DAY
+    return f"{total // 60:02d}:{total % 60:02d}"
+
+
+def windows_document(
+    windows: Sequence[tuple[clock_time, clock_time]] = DEPLOY_BLACKOUT_WINDOWS,
+) -> dict[str, Any]:
+    """Return the C3 calendar document of the blackout windows (Asia/Seoul weekdays, minute-widened).
+
+    Raises:
+        ValueError: The window count differs from the named windows.
+    """
+    if len(windows) != len(_WINDOW_NAMES):
+        raise ValueError(f"expected {len(_WINDOW_NAMES)} blackout windows, got {len(windows)}")
+    return {
+        "project": VPS_WINDOWS_PROJECT,
+        "windows": [
+            {"name": name, "tz": "Asia/Seoul", "days": "weekdays", "start": _hhmm_floor(start), "end": _hhmm_ceil(end)}
+            for name, (start, end) in zip(_WINDOW_NAMES, windows, strict=True)
+        ],
+    }
+
+
+def publish_windows(path: Path = VPS_WINDOWS_PATH) -> Path:
+    """Atomically write the C3 calendar document to path (parents created) and return the path."""
+    target = Path(path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    atomic_write_text(target, json.dumps(windows_document(), indent=1, sort_keys=True) + "\n", mode=0o644)
+    return target
+
+
 def _now() -> datetime:
     return datetime.now(_SEOUL)
 
 
 def main(argv: Sequence[str] | None = None) -> int:
-    """CLI: `python -m src.tools.deploy_window --wait`.
+    """CLI: `python -m src.tools.deploy_window [--wait | --publish PATH]`.
 
+    With --publish: write the C3 window calendar and exit 0.
     Without --wait: exit 0 outside a blackout, exit 3 inside one.
     With --wait: sleep until the blackout ends, emitting a heartbeat log
     line every DEPLOY_WAIT_HEARTBEAT_SECONDS, then exit 0.
     """
     parser = argparse.ArgumentParser(description="Deploy blackout gate for VPS convergence")
     parser.add_argument("--wait", action="store_true", help="sleep until the blackout ends")
+    parser.add_argument("--publish", type=Path, default=None, help="write the C3 window calendar to this path and exit")
     args = parser.parse_args(argv)
+    if args.publish is not None:
+        written = publish_windows(args.publish)
+        logger.info("[SYS] stage=deploy_window status=PUBLISHED path=%s", written)
+        return 0
     remaining = blackout_remaining(_now())
     if not args.wait:
         if remaining > timedelta(0):
