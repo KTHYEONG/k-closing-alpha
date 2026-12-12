@@ -1,6 +1,6 @@
 {
  "schema_version": 1,
- "generated_at": "2026-12-03T11:12:53+00:00",
+ "generated_at": "2026-12-11T14:35:36+00:00",
  "projects": {
   "kca": {
    "/api/dostk/chart": {
@@ -52,6 +52,14 @@
     ]
    },
    "/api/v1/quote/kr-stock/inquiry/daily-price": {
+    "brokers": [
+     "dbsec"
+    ],
+    "files": [
+     "src/api/dbsec/client.py"
+    ]
+   },
+   "/api/v1/quote/kr-stock/inquiry/multiprice": {
     "brokers": [
      "dbsec"
     ],
@@ -399,10 +407,20 @@
     ],
     "files": [
      "src/api/_transport.py",
+     "src/api/host_broker_contract.py",
      "src/api/kiwoom/client.py"
     ]
    },
    "ka10080": {
+    "brokers": [
+     "kiwoom"
+    ],
+    "files": [
+     "src/api/host_broker_contract.py",
+     "src/api/kiwoom/client.py"
+    ]
+   },
+   "ka10095": {
     "brokers": [
      "kiwoom"
     ],
@@ -415,10 +433,35 @@
      "kiwoom"
     ],
     "files": [
+     "src/api/host_broker_contract.py",
      "src/api/kiwoom/client.py"
     ]
    },
+   "t1404": {
+    "brokers": [
+     "ls"
+    ],
+    "files": [
+     "src/api/ls/client.py"
+    ]
+   },
+   "t1471": {
+    "brokers": [
+     "ls"
+    ],
+    "files": [
+     "src/api/ls/client.py"
+    ]
+   },
    "t1485": {
+    "brokers": [
+     "ls"
+    ],
+    "files": [
+     "src/api/ls/client.py"
+    ]
+   },
+   "t8407": {
     "brokers": [
      "ls"
     ],
@@ -451,6 +494,14 @@
     ]
    },
    "t8424": {
+    "brokers": [
+     "ls"
+    ],
+    "files": [
+     "src/api/ls/client.py"
+    ]
+   },
+   "t8436": {
     "brokers": [
      "ls"
     ],
@@ -981,6 +1032,30 @@
      "src/integrations/kis/investor_flow.py"
     ]
    },
+   "ka10079": {
+    "brokers": [
+     "kiwoom"
+    ],
+    "files": [
+     "src/integrations/host_broker_contract.py"
+    ]
+   },
+   "ka10080": {
+    "brokers": [
+     "kiwoom"
+    ],
+    "files": [
+     "src/integrations/host_broker_contract.py"
+    ]
+   },
+   "ka90005": {
+    "brokers": [
+     "kiwoom"
+    ],
+    "files": [
+     "src/integrations/host_broker_contract.py"
+    ]
+   },
    "t1702": {
     "brokers": [
      "ls"
@@ -991,6 +1066,26 @@
      "src/data/jobs/flow.py",
      "src/integrations/ls/client.py",
      "src/integrations/ls/investor_flow.py"
+    ]
+   },
+   "t8407": {
+    "brokers": [
+     "ls"
+    ],
+    "files": [
+     "src/data/evidence_sources.py",
+     "src/data/jobs/ls_quotes.py",
+     "src/integrations/ls/client.py"
+    ]
+   },
+   "t8436": {
+    "brokers": [
+     "ls"
+    ],
+    "files": [
+     "src/data/evidence_sources.py",
+     "src/data/jobs/ls_quotes.py",
+     "src/integrations/ls/client.py"
     ]
    }
   }
