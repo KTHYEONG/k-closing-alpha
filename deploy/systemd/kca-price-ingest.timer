@@ -1,8 +1,10 @@
 [Unit]
-Description=KCA price_history ingest (Mon-Fri 08:30 next-morning ingest of D-1, 11:30 pre-collect safety net)
+Description=KCA price_history ingest (Mon-Fri 08:30 next-morning ingest of D-1, 09:30/10:15 late-KRX retries, 11:30 pre-collect safety net)
 
 [Timer]
 OnCalendar=Mon..Fri 08:30:00 Asia/Seoul
+OnCalendar=Mon..Fri 09:30:00 Asia/Seoul
+OnCalendar=Mon..Fri 10:15:00 Asia/Seoul
 OnCalendar=Mon..Fri 11:30:00 Asia/Seoul
 Persistent=true
 Unit=kca-price-ingest.service

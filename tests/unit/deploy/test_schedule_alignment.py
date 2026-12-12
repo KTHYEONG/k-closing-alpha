@@ -48,8 +48,8 @@ def test_sweep_deadline_window_has_no_price_ingest() -> None:
 def test_price_ingest_timer_has_only_morning_slots() -> None:
     text = (_ROOT / "kca-price-ingest.timer").read_text(encoding="utf-8")
     slots = parse_timer_schedule(text)
-    assert len(slots) == 2
-    assert {slot.time_of_day.strftime("%H:%M:%S") for slot in slots} == {"08:30:00", "11:30:00"}
+    assert len(slots) == 4
+    assert {slot.time_of_day.strftime("%H:%M:%S") for slot in slots} == {"08:30:00", "09:30:00", "10:15:00", "11:30:00"}
     assert all(slot.weekdays == frozenset({0, 1, 2, 3, 4}) for slot in slots)
     assert "Persistent=true" in text
 

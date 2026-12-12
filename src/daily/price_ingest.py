@@ -16,6 +16,7 @@ import functools
 import logging
 import os
 import re
+import sys
 import uuid
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
@@ -121,6 +122,8 @@ class KrxRetryBudget:
 # generic 4 x 1 s budget (~90 s) failed the run. 8 tries with 15..105 s growing waits ride out ~10 min
 # per endpoint (420 s of waits + 8 x 20 s timeouts) while staying well inside TimeoutStartSec=45min.
 PRICE_INGEST_KRX_RETRY: KrxRetryBudget = KrxRetryBudget(retries=8, retry_sleep_sec=15.0)
+# C1 host contract: upstream not yet published -> SuccessExitStatus=75, retried by the next timer slot.
+PRICE_INGEST_DEFERRED_EXIT: int = 75
 _ADJUSTED_PRICE_COLUMNS: tuple[str, ...] = ("open", "high", "low", "close", "prev_close")
 _TOSS_PROGRAM_AMOUNT_KEYS: tuple[str, ...] = ("netBuyAmount", "netBuyAmt", "netBuyValue", "netBuyTradeAmount")
 
@@ -1181,7 +1184,21 @@ async def run_price_ingest(
                 trade_date = d
                 krx_cfg = cfg
                 observer = _price_page_observer(store, pd.Timestamp(trade_date).normalize().date(), run_id)
-                rows, source = _rows_for_date(trade_date, run_day, krx_cfg, observer)
+                try:
+                    rows, source = _rows_for_date(trade_date, run_day, krx_cfg, observer)
+                except KrxIntegrityError:
+                    raise
+                except RuntimeError as exc:
+                    # Late KRX publication surfaces as timeouts/404 on the newest day; before the deadline it
+                    # is treated as unpublished so the next timer slot retries instead of failing the unit.
+                    if not before_ingest_deadline(run_at):
+                        raise
+                    logger.info(
+                        "[DATA] stage=price_ingest status=DEFERRED reason=upstream_unavailable date=%s error=%s",
+                        pd.Timestamp(trade_date).date(),
+                        exc,
+                    )
+                    break
                 if rows.empty:
                     break  # 미게시: 이후 날짜는 연속성 때문에 시도하지 않는다
                 check_day_continuity(rows, prior)
@@ -1346,6 +1363,11 @@ async def run_price_ingest(
     return report
 
 
+def before_ingest_deadline(run_at: pd.Timestamp) -> bool:
+    """True while a missing newest day is still expected to appear before a later timer slot (C1 DEFERRED)."""
+    return f"{run_at.hour:02d}{run_at.minute:02d}{run_at.second:02d}" < PRICE_INGEST_STALE_ALERT_FROM_HHMMSS
+
+
 def record_stale_after_failure(
     run_at: pd.Timestamp, *, on_outcome: Callable[..., Any], path: str | os.PathLike[str] | None = None
 ) -> bool:
@@ -1381,13 +1403,18 @@ def record_stale_after_failure(
     return True
 
 
+def _kst_now() -> pd.Timestamp:
+    return pd.Timestamp.now(tz="Asia/Seoul").tz_localize(None)
+
+
 def main() -> None:
     configure_cli_logging()
     on_outcome = functools.partial(record_run_outcome, "price_ingest")
+    run_at = _kst_now()
     try:
-        report = asyncio.run(run_price_ingest(on_outcome=on_outcome))
+        report = asyncio.run(run_price_ingest(today=run_at, on_outcome=on_outcome))
     except Exception:
-        record_stale_after_failure(pd.Timestamp.now(tz="Asia/Seoul").tz_localize(None), on_outcome=on_outcome)
+        record_stale_after_failure(_kst_now(), on_outcome=on_outcome)
         raise
     from src.daily.security_classification import classification_gap_dates, run_security_classification_ingest
 
@@ -1414,6 +1441,9 @@ def main() -> None:
     from src.strategy.t1_attribution import run_t1_attribution
 
     run_t1_attribution()
+    if report.stale_panel and before_ingest_deadline(run_at):
+        logger.info("[DATA] stage=price_ingest status=DEFERRED reason=upstream_not_published exit=%d", PRICE_INGEST_DEFERRED_EXIT)
+        sys.exit(PRICE_INGEST_DEFERRED_EXIT)
 
 
 if __name__ == "__main__":  # pragma: no cover

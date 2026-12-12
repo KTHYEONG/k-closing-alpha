@@ -538,7 +538,7 @@ def test_main_runs_ingest_with_defaults(monkeypatch) -> None:
     monkeypatch.setattr(growth_shadow, "run_growth_shadow", lambda: 0)
     monkeypatch.setattr(t1_attribution, "run_t1_attribution", lambda: 0)
     mod.main()
-    assert [sorted(k) for k in seen] == [["on_outcome"]]
+    assert [sorted(k) for k in seen] == [["on_outcome", "today"]]
 
 
 def test_kca_price_ingest_service_runs_module() -> None:
@@ -556,8 +556,9 @@ def test_kca_price_ingest_timer_slots_avoid_decision_and_flow_windows() -> None:
     with open("deploy/systemd/kca-price-ingest.timer", encoding="utf-8") as f:
         content = f.read()
     slots = [(int(h), int(m)) for h, m in re.findall(r"OnCalendar=Mon\.\.Fri (\d{2}):(\d{2}):\d{2} Asia/Seoul", content)]
-    # Then: morning ingest (08:30 D-1) plus pre-collect safety net (11:30), none in 15:00-15:45 or 08:55-09:10 (paper-exit)
-    assert len(slots) == 2
+    # Then: morning ingest (08:30 D-1), late-KRX retries (09:30, 10:15), pre-collect safety net (11:30);
+    # none in 15:00-15:45 or 08:55-09:10 (paper-exit)
+    assert len(slots) == 4
     assert all(h < 12 for h, _ in slots)
     for h, m in slots:
         t = h * 60 + m
@@ -847,6 +848,7 @@ def test_price_ingest_main_runs_growth_shadow_then_t1_attribution_after_ingest(m
 
     class _EmptyReport:
         ingested_dates: list[str] = []
+        stale_panel: bool = False
 
     async def fake_ingest(**_kwargs):
         calls.append("ingest")
@@ -2267,3 +2269,89 @@ def test_broker_row_ratio_guard_applies(monkeypatch, tmp_path) -> None:
     # When / Then: the same continuity guard that protects KRX rejects the broker day
     with pytest.raises(KrxIntegrityError, match="row_ratio"):
         asyncio.run(mod.run_price_ingest(today=pd.Timestamp("2026-09-08"), path=path, krx_cfg=object(), kis=FakeKis(), kiwoom=FakeKiwoom()))
+
+
+def _krx_timeout_setup(monkeypatch, tmp_path, exc: Exception):
+    mod, days, path = _stale_panel_setup(monkeypatch, tmp_path, published=set())
+
+    def _fail(d, cfg, *, on_page=None):
+        raise exc
+
+    monkeypatch.setattr(mod, "fetch_krx_daily", _fail)
+    return mod, path
+
+
+def _ingest_at(mod, path, when: str, outcomes: list[tuple]):
+    return asyncio.run(mod.run_price_ingest(
+        today=pd.Timestamp(when), path=path, krx_cfg=object(),
+        kis=FakeKis(), kiwoom=FakeKiwoom(), toss=FakeToss(),
+        on_outcome=lambda outcome, **kw: outcomes.append((outcome, kw)),
+    ))
+
+
+def test_krx_upstream_failure_before_deadline_is_deferred_as_unpublished(monkeypatch, tmp_path) -> None:
+    mod, path = _krx_timeout_setup(monkeypatch, tmp_path, RuntimeError("krx http_status=unknown (all retries failed)"))
+    outcomes: list[tuple] = []
+
+    report = _ingest_at(mod, path, "2026-09-11 10:15", outcomes)
+
+    assert report.stale_panel is True and report.ingested_dates == []
+    assert outcomes[0][0] == "OK"
+
+
+def test_krx_upstream_failure_at_deadline_still_raises(monkeypatch, tmp_path) -> None:
+    mod, path = _krx_timeout_setup(monkeypatch, tmp_path, RuntimeError("krx http_status=unknown (all retries failed)"))
+
+    with pytest.raises(RuntimeError, match="all retries failed"):
+        _ingest_at(mod, path, "2026-09-11 11:00:00", [])
+
+
+def test_krx_integrity_error_is_never_deferred(monkeypatch, tmp_path) -> None:
+    import src.daily.price_ingest as mod
+
+    mod, path = _krx_timeout_setup(monkeypatch, tmp_path, mod.KrxIntegrityError("bad block"))
+
+    with pytest.raises(mod.KrxIntegrityError):
+        _ingest_at(mod, path, "2026-09-11 08:30", [])
+
+
+@pytest.mark.parametrize(("clock", "stale", "expect_exit"), [
+    ("08:30:00", True, 75),
+    ("10:59:59", True, 75),
+    ("11:30:00", True, None),
+    ("08:30:00", False, None),
+])
+def test_main_exits_deferred_only_when_stale_before_deadline(monkeypatch, tmp_path, clock, stale, expect_exit) -> None:
+    import src.daily.price_ingest as mod
+
+    _patch_main_side_jobs(monkeypatch, mod, [])
+
+    async def _fake(**kwargs):
+        return mod.IngestReport(ingested_dates=[], n_new_rows=0, n_corporate_events=0, stale_panel=stale)
+
+    monkeypatch.setattr(mod, "run_price_ingest", _fake)
+    monkeypatch.setattr(mod.settings, "PRICE_HISTORY_PARQUET_PATH", tmp_path / "absent.parquet")
+
+    monkeypatch.setattr(mod, "_kst_now", lambda: pd.Timestamp(f"2026-09-11 {clock}"))
+    if expect_exit is None:
+        mod.main()
+    else:
+        with pytest.raises(SystemExit) as info:
+            mod.main()
+        assert info.value.code == expect_exit
+
+
+def test_main_failure_records_stale_at_the_failure_clock_and_reraises(monkeypatch) -> None:
+    import src.daily.price_ingest as mod
+
+    async def _boom(**kwargs):
+        raise RuntimeError("krx http_status=unknown (all retries failed)")
+
+    seen: list[pd.Timestamp] = []
+    monkeypatch.setattr(mod, "run_price_ingest", _boom)
+    monkeypatch.setattr(mod, "_kst_now", lambda: pd.Timestamp("2026-09-11 11:30"))
+    monkeypatch.setattr(mod, "record_stale_after_failure", lambda run_at, **kw: seen.append(run_at) or True)
+
+    with pytest.raises(RuntimeError, match="all retries failed"):
+        mod.main()
+    assert seen == [pd.Timestamp("2026-09-11 11:30")]
