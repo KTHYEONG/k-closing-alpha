@@ -273,6 +273,7 @@ def test_price_ingest_main_triggers_classification_capture(monkeypatch):
 
         class _Report:
             ingested_dates = ["2026-09-18"]
+            stale_panel = False
 
         return _Report()
 
