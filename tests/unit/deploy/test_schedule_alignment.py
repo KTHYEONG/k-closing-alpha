@@ -116,3 +116,10 @@ def test_lookback_depth_boundary() -> None:
     assert CollectionSettings(COLLECTION_TAPE_LOOKBACK_DAYS=KIWOOM_TAPE_DEPTH_DAYS).COLLECTION_TAPE_LOOKBACK_DAYS == KIWOOM_TAPE_DEPTH_DAYS
     with pytest.raises(ValidationError, match="COLLECTION_TAPE_LOOKBACK_DAYS"):
         CollectionSettings(COLLECTION_TAPE_LOOKBACK_DAYS=KIWOOM_TAPE_DEPTH_DAYS + 1)
+
+
+def test_backup_prune_runs_after_backup_and_outside_the_audit_window() -> None:
+    prune = _to_seconds(_oncalendar_hhmmss("kca-backup-prune.timer"))
+    assert prune > _to_seconds(_oncalendar_hhmmss("kca-backup.timer"))
+    assert prune > _to_seconds(_oncalendar_hhmmss("kca-daily-audit.timer"))
+    assert prune > _to_seconds(_oncalendar_hhmmss("kca-altdata-capture.timer"))

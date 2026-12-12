@@ -3,7 +3,7 @@
 set -euo pipefail
 
 SRC_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/systemd" && pwd)"
-WRAPPER_SRC="$(cd "$(dirname "${BASH_SOURCE[0]}")/host" && pwd)/kca-run"
+HOST_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/host" && pwd)"
 LIB_DIR="${HOME}/.local/lib/kca"
 DEST_DIR="${HOME}/.config/systemd/user"
 
@@ -12,9 +12,11 @@ mkdir -p "${HOME}/.cache/kis"
 chmod 700 "${HOME}/.cache/kis"
 touch "${HOME}/.cache/kis/.host-admission"
 install -d -m 700 "${LIB_DIR}"
-WRAPPER_TMP="$(mktemp "${LIB_DIR}/.kca-run.XXXXXX")"
-install -m 0755 "${WRAPPER_SRC}" "${WRAPPER_TMP}"
-mv -f "${WRAPPER_TMP}" "${LIB_DIR}/kca-run"
+for wrapper in kca-run kca-heavy-io; do
+  WRAPPER_TMP="$(mktemp "${LIB_DIR}/.${wrapper}.XXXXXX")"
+  install -m 0755 "${HOST_DIR}/${wrapper}" "${WRAPPER_TMP}"
+  mv -f "${WRAPPER_TMP}" "${LIB_DIR}/${wrapper}"
+done
 cp "${SRC_DIR}"/kca-*.timer "${SRC_DIR}"/kca-*.service "${DEST_DIR}/"
 
 systemctl --user daemon-reload

@@ -1,0 +1,18 @@
+#!/usr/bin/env bash
+# Shared heavy-I/O lock (host contract C2): serialize big tree walks/rereads/bulk uploads across projects.
+# Lock order (C2a): take this lock BEFORE quant-gdrive.lock; never call this while holding the Drive lock.
+# Usage: kca-heavy-io <command> [args...]; exit 75 (C1 DEFERRED) when the lock stays busy past VPS_HEAVY_IO_WAIT_S.
+set -euo pipefail
+
+if [[ $# -lt 1 ]]; then
+  printf '[SYS] stage=heavy_io status=USAGE_ERROR reason=empty_command\n' >&2
+  exit 64
+fi
+lock="${VPS_HEAVY_IO_LOCK:-/run/user/$(id -u)/vps-heavy-io.lock}"
+wait_s="${VPS_HEAVY_IO_WAIT_S:-3600}"
+exec {lock_fd}>>"$lock"
+if ! /usr/bin/flock -w "$wait_s" "$lock_fd"; then
+  printf '[SYS] stage=heavy_io status=heavy_io_busy lock=%s wait_s=%s command=%s\n' "$lock" "$wait_s" "${1##*/}" >&2
+  exit 75
+fi
+exec "$@"

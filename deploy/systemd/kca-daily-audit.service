@@ -12,6 +12,8 @@ Environment=TZ=Asia/Seoul
 Environment=BROKER_ADMISSION_CLASS=standard
 # 실측 최대 75초 → 30분
 TimeoutStartSec=30min
-# prune may delete directories during the recursive chown; a vanished path must not fail the unit
-ExecStartPre=-/usr/bin/sudo /usr/bin/chown -R ubuntu:ubuntu %h/k-closing-alpha/data %h/k-closing-alpha/artifacts %h/.cache/kis
-ExecStart=/usr/bin/flock -w 600 %t/kca-audit.lock %h/.local/bin/uv run python -m src.tools.daily_audit
+# No recursive chown: every container writes as the host uid (kca-run --user); or-vps had 0 foreign-owned files on 2026-12-12.
+# C2: heavy-I/O lock before the audit lock; wait bounded below TimeoutStartSec, 75 = heavy_io_busy (C1 DEFERRED).
+Environment=VPS_HEAVY_IO_WAIT_S=1200
+SuccessExitStatus=75
+ExecStart=%h/.local/lib/kca/kca-heavy-io /usr/bin/flock -w 600 %t/kca-audit.lock %h/.local/bin/uv run python -m src.tools.daily_audit

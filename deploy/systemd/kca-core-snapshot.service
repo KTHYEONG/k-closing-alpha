@@ -12,4 +12,6 @@ Environment=TZ=Asia/Seoul
 TimeoutStartSec=2h
 # 14-day max 49.073s (or-vps, 2026-10-08); max(600s baseline, 1.5x rounded up to 5min with 5min floor).
 X-ExpectedRuntimeSec=600
-ExecStart=/usr/bin/flock -w 7200 %t/quant-gdrive.lock %h/.local/bin/uv run python -m src.tools.core_snapshot
+# C2: shared heavy-I/O lock taken before the Drive lock (C2a order); 75 = heavy_io_busy (C1 DEFERRED).
+SuccessExitStatus=75
+ExecStart=%h/.local/lib/kca/kca-heavy-io /usr/bin/flock -w 7200 %t/quant-gdrive.lock %h/.local/bin/uv run python -m src.tools.core_snapshot

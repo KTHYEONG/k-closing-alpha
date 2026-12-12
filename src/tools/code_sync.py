@@ -42,6 +42,8 @@ ADMISSION_DIR_MODE: int = 0o700
 # 컨테이너 실행 래퍼가 설치되는 호스트 디렉터리와 파일 권한
 KCA_RUN_DIR_MODE: int = 0o700
 KCA_RUN_FILE_MODE: int = 0o755
+# Host wrappers units reference via %h/.local/lib/kca: container runner and the shared heavy-I/O lock (C2).
+HOST_WRAPPERS: tuple[str, ...] = ("kca-run", "kca-heavy-io")
 
 
 @dataclass(frozen=True)
@@ -90,31 +92,32 @@ def _default_kca_run_lib_dir() -> Path:
     return Path.home() / ".local" / "lib" / "kca"
 
 
-def install_kca_run_wrapper(repo_dir: str, *, lib_dir: Path | None = None) -> bool:
-    """Atomically install deploy/host/kca-run before any unit referencing it.
+def install_kca_run_wrapper(repo_dir: str, *, lib_dir: Path | None = None, name: str = "kca-run") -> bool:
+    """Atomically install one deploy/host wrapper before any unit referencing it.
 
     Args:
-        repo_dir: Repository checkout containing deploy/host/kca-run.
+        repo_dir: Repository checkout containing deploy/host/<name>.
         lib_dir: Destination directory; None selects ~/.local/lib/kca.
+        name: Wrapper file name, one of HOST_WRAPPERS.
 
     Returns:
         True when the wrapper was installed, False when unchanged or absent.
     """
-    src = Path(repo_dir) / "deploy" / "host" / "kca-run"
+    src = Path(repo_dir) / "deploy" / "host" / name
     if not src.is_file():
         return False
     dest_dir = Path(lib_dir) if lib_dir is not None else _default_kca_run_lib_dir()
     dest_dir.mkdir(mode=KCA_RUN_DIR_MODE, parents=True, exist_ok=True)
     os.chmod(dest_dir, KCA_RUN_DIR_MODE)
     data = src.read_bytes()
-    target = dest_dir / "kca-run"
+    target = dest_dir / name
     if (
         target.is_file()
         and target.read_bytes() == data
         and stat.S_IMODE(target.stat().st_mode) == KCA_RUN_FILE_MODE
     ):
         return False
-    fd, tmp_name = tempfile.mkstemp(dir=str(dest_dir), prefix=".kca-run.")
+    fd, tmp_name = tempfile.mkstemp(dir=str(dest_dir), prefix=f".{name}.")
     try:
         with os.fdopen(fd, "wb") as handle:
             handle.write(data)
@@ -159,7 +162,8 @@ def install_systemd_units(
     """
     src_dir = Path(repo_dir) / "deploy" / "systemd"
     dest = dest_dir if dest_dir is not None else Path.home() / ".config" / "systemd" / "user"
-    install_kca_run_wrapper(repo_dir, lib_dir=lib_dir)
+    for wrapper in HOST_WRAPPERS:
+        install_kca_run_wrapper(repo_dir, lib_dir=lib_dir, name=wrapper)
     dest.mkdir(parents=True, exist_ok=True)
     wanted = {path.name: path for pattern in SYSTEMD_UNIT_GLOBS for path in src_dir.glob(pattern)}
     installed = {path.name for pattern in SYSTEMD_UNIT_GLOBS for path in dest.glob(pattern)}

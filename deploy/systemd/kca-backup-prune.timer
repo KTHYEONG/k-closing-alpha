@@ -1,8 +1,8 @@
 [Unit]
-Description=KCA offsite backup retention prune (weekdays 21:00 KST)
+Description=KCA offsite backup retention prune (weekdays 22:45 KST, after the 22:15 backup and outside the 21:20 audit window)
 
 [Timer]
-OnCalendar=Mon..Fri 21:00:00 Asia/Seoul
+OnCalendar=Mon..Fri 22:45:00 Asia/Seoul
 Persistent=true
 Unit=kca-backup-prune.service
 

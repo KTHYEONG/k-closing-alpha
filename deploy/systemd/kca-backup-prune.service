@@ -10,4 +10,6 @@ EnvironmentFile=%h/quant-secrets/k-closing-alpha.env
 Environment=TZ=Asia/Seoul
 # 보관 정리 상한 3시간 (기존 유지)
 TimeoutStartSec=3h
-ExecStart=/usr/bin/flock -w 7200 %t/quant-gdrive.lock %h/.local/bin/uv run python -m src.tools.backup_prune
+# C2: shared heavy-I/O lock taken before the Drive lock (C2a order); 75 = heavy_io_busy (C1 DEFERRED).
+SuccessExitStatus=75
+ExecStart=%h/.local/lib/kca/kca-heavy-io /usr/bin/flock -w 7200 %t/quant-gdrive.lock %h/.local/bin/uv run python -m src.tools.backup_prune

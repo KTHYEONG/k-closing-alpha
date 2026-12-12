@@ -146,7 +146,7 @@ def test_backup_prune_service_holds_shared_drive_lock() -> None:
     root = pathlib.Path(__file__).resolve().parents[3] / "deploy" / "systemd"
     text = (root / "kca-backup-prune.service").read_text(encoding="utf-8")
 
-    assert "ExecStart=/usr/bin/flock -w 7200 %t/quant-gdrive.lock" in text
+    assert "ExecStart=%h/.local/lib/kca/kca-heavy-io /usr/bin/flock -w 7200 %t/quant-gdrive.lock" in text
     assert "src.tools.backup_prune" in text
     assert "TimeoutStartSec=" in text
 
@@ -730,36 +730,43 @@ def test_every_kca_service_loads_shared_runtime_env_file() -> None:
     assert hardcoded == [], hardcoded
 
 
-def test_daily_audit_and_backup_normalize_ownership_before_reading_container_writes() -> None:
+def test_no_unit_recursively_chowns_the_data_tree() -> None:
     import pathlib
 
     root = pathlib.Path(__file__).resolve().parents[3] / "deploy" / "systemd"
-    expected_chown_line = {
-        # daily_audit는 data/artifacts(파케이 산출물)뿐 아니라 list_stale_kis_tokens가
-        # 읽는 ~/.cache/kis 토큰 캐시도 컨테이너가 root로 남기므로 함께 정규화해야 한다.
-        # systemctl --user list-units(호스트 systemd 세션) 조회가 필요해 Docker화할 수
-        # 없다 -- 실측: 컨테이너 안엔 systemctl이 없어 실패유닛 점검이
-        # "<systemctl unavailable: FileNotFoundError>"로 조용히 무력화됐다.
-        "kca-daily-audit.service": (
-            "ExecStartPre=-/usr/bin/sudo /usr/bin/chown -R ubuntu:ubuntu "
-            "%h/k-closing-alpha/data %h/k-closing-alpha/artifacts %h/.cache/kis"
-        ),
-        "kca-backup.service": (
-            "ExecStartPre=-/usr/bin/sudo /usr/bin/chown -R ubuntu:ubuntu "
-            "%h/k-closing-alpha/data %h/k-closing-alpha/artifacts"
-        ),
-    }
+    # Containers write as the host uid (kca-run --user), so a nightly chown -R over the 15 GB data/artifacts
+    # tree is pure inode-walk cost; only the reconcile tick keeps its narrowly scoped chown.
+    for unit in sorted(root.glob("kca-*.service")):
+        for line in unit.read_text(encoding="utf-8").splitlines():
+            if "/usr/bin/chown" not in line:
+                continue
+            targets = line.split("ubuntu:ubuntu", 1)[1].split()
+            assert "%h/k-closing-alpha/data" not in targets, unit.name
+            assert "%h/k-closing-alpha/artifacts" not in targets, unit.name
 
-    for name, chown_line in expected_chown_line.items():
+
+HEAVY_IO_UNITS: tuple[str, ...] = (
+    "kca-backup.service",
+    "kca-backup-prune.service",
+    "kca-core-snapshot.service",
+    "kca-offsite-verify.service",
+    "kca-daily-audit.service",
+)
+
+
+def test_heavy_units_take_the_shared_heavy_io_lock_before_any_other_lock() -> None:
+    import pathlib
+
+    root = pathlib.Path(__file__).resolve().parents[3] / "deploy" / "systemd"
+    for name in HEAVY_IO_UNITS:
         lines = (root / name).read_text(encoding="utf-8").splitlines()
-        assert chown_line in lines, name
-        chown_idx = lines.index(chown_line)
-        exec_start_idx = next(i for i, line in enumerate(lines) if line.startswith("ExecStart="))
-        assert chown_idx < exec_start_idx, name
-
-    # 컨테이너 유닛 자체는 이미 root로 쓰는 쪽이므로 이 정규화 훅이 필요 없다
-    collect_text = (root / "kca-collect.service").read_text(encoding="utf-8")
-    assert "ExecStartPre=/usr/bin/sudo /usr/bin/chown" not in collect_text
+        exec_start = next(line for line in lines if line.startswith("ExecStart="))
+        assert exec_start.startswith("ExecStart=%h/.local/lib/kca/kca-heavy-io /usr/bin/flock "), name
+        assert "SuccessExitStatus=75" in lines, name
+    audit = (root / "kca-daily-audit.service").read_text(encoding="utf-8").splitlines()
+    wait = int(next(line for line in audit if line.startswith("Environment=VPS_HEAVY_IO_WAIT_S=")).split("=", 2)[2])
+    timeout = next(line for line in audit if line.startswith("TimeoutStartSec=")).split("=", 1)[1]
+    assert wait < _parse_systemd_duration(timeout)
 
 
 def test_backup_prune_timer_runs_every_weekday() -> None:
@@ -768,7 +775,7 @@ def test_backup_prune_timer_runs_every_weekday() -> None:
     root = pathlib.Path(__file__).resolve().parents[3] / "deploy" / "systemd"
     text = (root / "kca-backup-prune.timer").read_text(encoding="utf-8")
 
-    assert "OnCalendar=Mon..Fri 21:00:00 Asia/Seoul" in text
+    assert "OnCalendar=Mon..Fri 22:45:00 Asia/Seoul" in text
     assert "*-*-01" not in text
     assert "Persistent=true" in text
 

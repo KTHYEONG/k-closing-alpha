@@ -317,3 +317,51 @@ def test_code_sync_wrapper_defaults_to_user_lib_dir(tmp_path: Path, monkeypatch:
 
     assert code_sync.install_kca_run_wrapper(str(repo)) is True
     assert (tmp_path / ".local" / "lib" / "kca" / "kca-run").read_bytes() == b"#!/usr/bin/env bash\n"
+
+
+HEAVY_IO = Path(__file__).resolve().parents[3] / "deploy" / "host" / "kca-heavy-io"
+
+
+def _heavy_io(tmp_path: Path, *args: str, wait_s: str = "1") -> subprocess.CompletedProcess[str]:
+    env = {"PATH": "/usr/bin:/bin", "VPS_HEAVY_IO_LOCK": str(tmp_path / "heavy.lock"), "VPS_HEAVY_IO_WAIT_S": wait_s}
+    return subprocess.run(  # noqa: S603 - fixed repo script, test-controlled argv
+        ["/bin/bash", str(HEAVY_IO), *args], capture_output=True, text=True, env=env, timeout=30, check=False
+    )
+
+
+def test_heavy_io_runs_the_command_and_propagates_its_exit(tmp_path: Path) -> None:
+    assert _heavy_io(tmp_path, "true").returncode == 0
+    assert _heavy_io(tmp_path, "bash", "-c", "exit 3").returncode == 3
+
+
+def test_heavy_io_defers_with_75_when_the_lock_stays_busy(tmp_path: Path) -> None:
+    lock = tmp_path / "heavy.lock"
+    with lock.open("a") as handle:
+        import fcntl
+
+        fcntl.flock(handle, fcntl.LOCK_EX)
+        result = _heavy_io(tmp_path, "true", wait_s="0")
+    assert result.returncode == 75
+    assert "[SYS] stage=heavy_io status=heavy_io_busy" in result.stderr
+
+
+def test_heavy_io_rejects_an_empty_command(tmp_path: Path) -> None:
+    result = _heavy_io(tmp_path)
+    assert result.returncode == 64
+    assert "USAGE_ERROR" in result.stderr
+
+
+def test_code_sync_installs_every_host_wrapper(tmp_path: Path) -> None:
+    from src.tools import code_sync
+
+    repo = tmp_path / "repo"
+    (repo / "deploy" / "host").mkdir(parents=True)
+    (repo / "deploy" / "systemd").mkdir(parents=True)
+    for name in code_sync.HOST_WRAPPERS:
+        (repo / "deploy" / "host" / name).write_bytes(f"#!/usr/bin/env bash\n# {name}\n".encode())
+    lib = tmp_path / "lib"
+
+    code_sync.install_systemd_units(str(repo), dest_dir=tmp_path / "units", lib_dir=lib, run_fn=lambda *a, **k: None)
+
+    assert sorted(p.name for p in lib.iterdir()) == sorted(code_sync.HOST_WRAPPERS)
+    assert "kca-heavy-io" in code_sync.HOST_WRAPPERS
