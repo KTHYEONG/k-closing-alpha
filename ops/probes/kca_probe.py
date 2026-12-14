@@ -21,6 +21,7 @@ KST, UTC = ZoneInfo("Asia/Seoul"), ZoneInfo("UTC")
 NOW = datetime.now(KST)
 TODAY = NOW.date()
 W = sys.argv[1]
+PRUNE_HMS = "22:45:00"  # must equal OnCalendar time in deploy/systemd/kca-backup-prune.timer (tests enforce)
 ROOT, CAP = Path("data"), Path("data/history/capture")
 RCLONE, REMOTE = os.path.expanduser("~/.local/bin/rclone"), "gdrive:quant-lake/live/k-closing-alpha"
 def out(cid, st, **kv):
@@ -381,10 +382,10 @@ def b_offsite(d):
 def b_prune():
     @check("B05")
     def _():
-        last = TODAY if NOW >= at(TODAY, "21:05:00") and TODAY.weekday() < 5 else TODAY - timedelta(days=1)
+        last = TODAY if NOW >= at(TODAY, PRUNE_HMS) + timedelta(minutes=5) and TODAY.weekday() < 5 else TODAY - timedelta(days=1)
         while last.weekday() >= 5:
             last -= timedelta(days=1)
-        summ = jr("backup-prune", at(last, "20:59:00"), at(last, "23:59:00"), r"stage=backup_prune (dry_run|step=)")
+        summ = jr("backup-prune", at(last, PRUNE_HMS) - timedelta(minutes=1), at(last, "23:59:00"), r"stage=backup_prune (dry_run|step=)")
         failed = [l for l in summ if "status=failed" in l]
         kept = re.search(r"sealed_kept=(\d+)", summ[-1]).group(1) if summ and "sealed_kept" in summ[-1] else "?"
         ages = {}
@@ -400,7 +401,7 @@ def b_prune():
         kept_local = []
         for tier in ("raw", "normalized", "manifests"):
             for p in sorted((CAP / tier).iterdir()):
-                if re.fullmatch(r"\d{4}-\d{2}-\d{2}", p.name) and date.fromisoformat(p.name) < cutoff and datetime.fromtimestamp(p.stat().st_mtime, KST) < at(last, "21:00:00"):
+                if re.fullmatch(r"\d{4}-\d{2}-\d{2}", p.name) and date.fromisoformat(p.name) < cutoff and datetime.fromtimestamp(p.stat().st_mtime, KST) < at(last, PRUNE_HMS):
                     kept_local.append(f"{tier}/{p.name}")
         out("B05", lv(not summ or bool(failed), kept != "0" or bool(kept_local)), last_prune=last, summary=bool(summ), failed=failed or "-", sealed_kept=kept, kept_local_pre_prune_n=len(kept_local), kept_local_pre_prune=kept_local[:5] or "-", remote_deleted=ages)
 def a_heartbeat(expect_date=None):
@@ -458,7 +459,7 @@ if W == "M":
         expected = sum(1 for p in (Path(__file__).resolve().parents[2] / "deploy" / "systemd").glob("kca-*.timer") if not p.name.startswith("kca-alert@"))
         out("H01", lv(n != expected or bool(failed) or linger != "yes", bool(off)), timers=n, expected=expected, not_enabled=off or "-", failed=failed or "-", linger=linger)
     wk = TODAY.weekday() < 5
-    runs("R01", [("archive-intraday", D, "20:05:00", 1), ("tape-sweep", D, "20:35:00", 1), ("backup-prune", D, "21:00:00", 1), ("daily-audit", D, "21:20:00", 1),
+    runs("R01", [("archive-intraday", D, "20:05:00", 1), ("tape-sweep", D, "20:35:00", 1), ("backup-prune", D, PRUNE_HMS, 1), ("daily-audit", D, "21:20:00", 1),
                  ("altdata-capture", D, "21:35:00", 1), ("backup", YDAY, "22:15:00", 1), ("extended-backfill", YDAY, "23:05:00", 1)]
          + ([("kis-token-warmup", TODAY, "07:05:00", 1), ("kiwoom-token-rotate", TODAY, "07:10:00", 1)] if wk and NOW > at(TODAY, "07:12:00") else []))
     expect("R02", YDAY, {"extended_backfill": {"OK"}})
@@ -629,8 +630,9 @@ if W == "E":
 if W == "N":
     import pandas as pd
     runs("R01", [("archive-intraday-regular", D, "15:40:00", 1), ("aftermarket-book", D, "15:40:00", 1), ("auction-path", D, "15:45:00", 1), ("decision-extras", D, "16:30:00", 1), ("archive-intraday", D, "20:05:00", 1),
-                 ("tape-sweep", D, "20:35:00", 1), ("backup-prune", D, "21:00:00", 1), ("daily-audit", D, "21:20:00", 1)]
-         + ([("altdata-capture", D, "21:35:00", 1)] if NOW > at(D, "21:45:00") else []))
+                 ("tape-sweep", D, "20:35:00", 1), ("daily-audit", D, "21:20:00", 1)]
+         + ([("altdata-capture", D, "21:35:00", 1)] if NOW > at(D, "21:45:00") else [])
+         + ([("backup-prune", D, PRUNE_HMS, 1)] if NOW > at(D, PRUNE_HMS) + timedelta(minutes=5) else []))
     r_degraded(D)
     if shifted(D):  # archive-intraday, auction-path, cohort completeness and the 1m/tick partitions are skipped by design on a KRX-shifted day
         for _cid in ("C03", "C04", "C05", "C06", "C13", "C15", "C11", "Q06", "Q08"):

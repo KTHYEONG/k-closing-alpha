@@ -123,3 +123,17 @@ def test_c15_share_uses_scan_present_rows() -> None:
     assert "scanned['kiwoom_cntr_str'].notna().mean()" in body
     assert "scan_rows == 0" in body
     assert "scan_rows=scan_rows" in body
+
+
+def test_prune_time_matches_timer_unit() -> None:
+    # 2026-12-14: the timer moved to 22:45 but the probe still judged prune at 21:00 and FAILed R01/B05 before it ran.
+    tree = ast.parse(PROBE.read_text(encoding="utf-8"))
+    assign = next(
+        n for n in tree.body
+        if isinstance(n, ast.Assign) and any(isinstance(t, ast.Name) and t.id == "PRUNE_HMS" for t in n.targets)
+    )
+    timer = (REPO / "deploy" / "systemd" / "kca-backup-prune.timer").read_text(encoding="utf-8")
+    match = re.search(r"^OnCalendar=Mon\.\.Fri (\d{2}:\d{2}:\d{2}) Asia/Seoul$", timer, re.MULTILINE)
+    assert match is not None
+    assert assign.value.value == match.group(1)
+    assert '"backup-prune", D, "21:00:00"' not in PROBE.read_text(encoding="utf-8")
