@@ -21,6 +21,7 @@ import pandas as pd
 from src import settings
 from src.config.base import TOPK_DECISIONS_PARQUET_NAME
 from src.data.io_utils import atomic_write_parquet
+from src.data.panel_integrity import read_price_history_since
 from src.ml.costaware_topk import compute_net_return
 from src.strategy.contract import AA_COST, KRX_DAILY_LIMIT_RATIO, MIN_TOP_K
 
@@ -285,7 +286,8 @@ def run_growth_shadow(
         logger.warning("[PORTFOLIO] stage=growth_shadow status=NO_DECISIONS path=%s", dec_path)
         return 0
     decisions = pd.read_parquet(dec_path)
-    price_history = pd.read_parquet(ph_path, columns=["date", "symbol", "open", "close"])
+    first_day = pd.to_datetime(decisions["decision_date"]).dt.normalize().min() if "decision_date" in decisions.columns else None
+    price_history = read_price_history_since(ph_path, columns=["date", "symbol", "open", "close"], first_day=first_day)
     # 매일 전체 재계산: 야간 배치는 작아 청크 없이 전량 처리
     ledger = build_shadow_ledger(realize_decision_returns(decisions, price_history))
     atomic_write_parquet(ledger, dest)

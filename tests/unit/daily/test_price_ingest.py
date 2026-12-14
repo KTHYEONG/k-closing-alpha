@@ -2355,3 +2355,24 @@ def test_main_failure_records_stale_at_the_failure_clock_and_reraises(monkeypatc
     with pytest.raises(RuntimeError, match="all retries failed"):
         mod.main()
     assert seen == [pd.Timestamp("2026-09-11 11:30")]
+
+
+def test_merge_and_adjust_marks_only_new_date_symbol_pairs() -> None:
+    from src.daily.price_ingest import merge_and_adjust
+
+    d = [pd.Timestamp(x) for x in ("2026-09-07", "2026-09-08", "2026-09-09", "2026-09-10")]
+    panel = pd.DataFrame(
+        _panel_rows("A", d[:3], [10000.0, 10000.0, 10000.0])
+        + _panel_rows("B", d, [3000.0, 3000.0, 3000.0, 3000.0])
+    )
+    new = pd.DataFrame([
+        {"date": d[3], "symbol": "A", "open": 2100.0, "high": 2100.0, "low": 2100.0, "close": 2100.0, "prev_close": 2000.0, "volume": 5000.0},
+    ])
+    new["date"] = new["date"].astype("datetime64[s]")
+
+    merged, _events, changed = merge_and_adjust(panel, new, d)
+
+    flags = pd.Series(changed.to_numpy(), index=pd.MultiIndex.from_arrays([merged["symbol"], merged["date"]]))
+    assert flags.loc[("A", d[3])]
+    assert not flags.loc["B"].any()
+    assert flags.loc[("A", d[0])]

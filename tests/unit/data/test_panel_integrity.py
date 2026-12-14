@@ -571,3 +571,150 @@ def test_prepare_price_panel_uses_close_raw_for_tick_cost() -> None:
     assert with_raw["tick_cost_bp"].iloc[0] == pytest.approx(float(tick_cost_bp(np.array([2650000.0]), dates, np.array(["KOSPI"], dtype=object))[0]))
     assert with_raw["tick_cost_bp"].iloc[0] < adjusted_only["tick_cost_bp"].iloc[0]
     assert with_raw["chg_ratio"].iloc[0] == pytest.approx(53000.0 / 52140.0 - 1.0)
+
+
+_BREADTH_QUOTES: tuple[tuple[str, float, float], ...] = (
+    ("000001", 110.0, 100.0),
+    ("000002", 112.0, 100.0),
+    ("000003", 90.0, 100.0),
+    ("000004", 100.0, 100.0),
+    ("000005", 105.0, float("nan")),
+    ("000006", 200.0, 100.0),
+)
+
+
+def _breadth_panel_frame(dates: list[str], *, string_dates: bool = False):
+    import pandas as pd
+
+    rows = []
+    for session, day in enumerate(dates):
+        for position, (sym, quoted, prev) in enumerate(_BREADTH_QUOTES):
+            # Each later session turns one more advancer into a decliner, so sessions differ in breadth.
+            close = 90.0 if position < session else quoted
+            rows.append({
+                "date": day if string_dates else pd.Timestamp(day),
+                "symbol": sym,
+                "open": close,
+                "high": close,
+                "low": close,
+                "close": close,
+                "prev_close": prev,
+                "volume": 1000.0,
+                "market_cap_100m": 500.0,
+                "trade_value_100m": 100.0,
+                "market": "KOSPI",
+                "daily_change_pct": -1.0,
+            })
+    return pd.DataFrame(rows)
+
+
+def test_latest_market_breadth_matches_full_panel(tmp_path) -> None:
+    import math
+
+    import pytest
+
+    from src.data.panel_integrity import compute_latest_market_breadth, load_latest_market_breadth, load_price_panel
+
+    path = tmp_path / "price_history.parquet"
+    _breadth_panel_frame(["2024-01-02", "2024-01-03", "2024-01-04"]).to_parquet(path)
+    panel, _ = load_price_panel(path)
+
+    for as_of in ("2024-01-10", "2024-01-03", "2024-01-03T12:00", "2024-01-04", "2024-01-03 00:00:00.000000001", "NaT"):
+        expected = compute_latest_market_breadth(panel, as_of)
+        actual = load_latest_market_breadth(path, as_of)
+        assert actual == expected or (math.isnan(expected) and math.isnan(actual)), as_of
+    assert load_latest_market_breadth(path, "2024-01-10") == pytest.approx(-1.0)
+
+
+def test_latest_market_breadth_uses_latest_session_of_stale_panel(tmp_path) -> None:
+    import pytest
+
+    from src.data.panel_integrity import load_latest_market_breadth
+
+    path = tmp_path / "price_history.parquet"
+    _breadth_panel_frame(["2024-01-02", "2024-01-03"]).to_parquet(path)
+
+    assert load_latest_market_breadth(path, "2025-06-01") == pytest.approx(-1 / 3, abs=1e-6)
+
+
+def test_latest_market_breadth_nan_without_prior_session_and_raises_when_absent(tmp_path) -> None:
+    import math
+
+    import pytest
+
+    from src.data.panel_integrity import load_latest_market_breadth
+
+    path = tmp_path / "price_history.parquet"
+    _breadth_panel_frame(["2024-01-02", "2024-01-03"]).to_parquet(path)
+
+    assert math.isnan(load_latest_market_breadth(path, "2024-01-02"))
+    assert math.isnan(load_latest_market_breadth(path, "2023-12-01"))
+    with pytest.raises(FileNotFoundError):
+        load_latest_market_breadth(tmp_path / "missing.parquet", "2024-01-10")
+
+
+def test_latest_market_breadth_accepts_string_dates(tmp_path) -> None:
+    from src.data.panel_integrity import compute_latest_market_breadth, load_latest_market_breadth, load_price_panel
+
+    path = tmp_path / "price_history.parquet"
+    _breadth_panel_frame(["2024-01-02", "2024-01-03"], string_dates=True).to_parquet(path)
+    panel, _ = load_price_panel(path)
+
+    for as_of in ("2024-01-10", "2024-01-03"):
+        assert load_latest_market_breadth(path, as_of) == compute_latest_market_breadth(panel, as_of)
+
+
+def test_latest_market_breadth_keeps_full_panel_date_parsing(tmp_path) -> None:
+    from src.data.panel_integrity import compute_latest_market_breadth, load_latest_market_breadth, load_price_panel
+
+    path = tmp_path / "price_history.parquet"
+    # Day-first strings: parsing the selected session alone would read 05/02 as 2 May.
+    _breadth_panel_frame(["15/01/2024", "05/02/2024"], string_dates=True).to_parquet(path)
+    panel, _ = load_price_panel(path)
+
+    expected = compute_latest_market_breadth(panel, "2024-02-06")
+    assert load_latest_market_breadth(path, "2024-02-06") == expected
+
+
+def test_read_price_history_since_filters_only_temporal_dates(tmp_path) -> None:
+    import pandas as pd
+
+    from src.data.panel_integrity import read_price_history_since
+
+    dates = ["2024-01-02", "2024-01-03", "2024-01-04"]
+    timestamp_path = tmp_path / "timestamp.parquet"
+    _breadth_panel_frame(dates).to_parquet(timestamp_path)
+    string_path = tmp_path / "string.parquet"
+    _breadth_panel_frame(dates, string_dates=True).to_parquet(string_path)
+    columns = ["date", "symbol", "close"]
+
+    filtered = read_price_history_since(timestamp_path, columns=columns, first_day=pd.Timestamp("2024-01-03"))
+    assert filtered["date"].min() == pd.Timestamp("2024-01-03")
+    assert set(filtered["symbol"]) == {sym for sym, _, _ in _BREADTH_QUOTES}
+    assert len(filtered) == 2 * len(_BREADTH_QUOTES)
+
+    for first_day in (None, pd.NaT):
+        assert len(read_price_history_since(timestamp_path, columns=columns, first_day=first_day)) == 3 * len(_BREADTH_QUOTES)
+    assert len(read_price_history_since(string_path, columns=columns, first_day=pd.Timestamp("2024-01-03"))) == 3 * len(_BREADTH_QUOTES)
+
+    frame = _breadth_panel_frame(dates)
+    zoned_path = tmp_path / "zoned.parquet"
+    frame.assign(date=frame["date"].dt.tz_localize("Asia/Seoul")).to_parquet(zoned_path)
+    assert len(read_price_history_since(zoned_path, columns=columns, first_day=pd.Timestamp("2024-01-03"))) == 3 * len(_BREADTH_QUOTES)
+    date_path = tmp_path / "date32.parquet"
+    frame.assign(date=frame["date"].dt.date).to_parquet(date_path)
+    assert len(read_price_history_since(date_path, columns=columns, first_day=pd.Timestamp("2024-01-03"))) == 2 * len(_BREADTH_QUOTES)
+
+
+def test_read_price_history_since_reads_unfiltered_without_date_field_and_raises_when_absent(tmp_path) -> None:
+    import pandas as pd
+    import pytest
+
+    from src.data.panel_integrity import read_price_history_since
+
+    path = tmp_path / "no_date.parquet"
+    pd.DataFrame({"symbol": ["000001", "000002"], "close": [1.0, 2.0]}).to_parquet(path)
+
+    assert len(read_price_history_since(path, columns=["symbol", "close"], first_day=pd.Timestamp("2024-01-03"))) == 2
+    with pytest.raises(FileNotFoundError):
+        read_price_history_since(tmp_path / "missing.parquet", columns=["symbol"], first_day=None)

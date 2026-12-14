@@ -477,3 +477,65 @@ def test_build_shadow_ledger_unrealized_day_does_not_reopen_closed_gate():
     assert not bool(after_warmup["trail_gate_open"].any())
     assert bool((after_warmup["arm_k3_trail_net"] == 0.0).all())
     assert bool(ledger.iloc[:120]["trail_gate_open"].all())
+
+
+def test_run_growth_shadow_ignores_history_before_first_decision(tmp_path):
+    import pandas as pd
+    import pandas.testing as pdt
+    from src.strategy.growth_shadow import build_shadow_ledger, realize_decision_returns, run_growth_shadow
+
+    dec_path = tmp_path / "topk_decisions.parquet"
+    ph_path = tmp_path / "price_history.parquet"
+    out_path = tmp_path / "growth_shadow.parquet"
+    picks = [("000001", 0.03), ("000002", 0.02), ("000003", 0.01)]
+    # Two decision dates: the lower bound must be the earliest one, not the latest.
+    decisions = pd.concat([_decisions("2026-09-01", picks), _decisions("2026-09-02", picks)], ignore_index=True)
+    decisions.to_parquet(dec_path)
+    history = _ph([
+        ("2026-09-03", "000001", 1050, 1000), ("2026-09-03", "000002", 990, 1000), ("2026-09-03", "000003", 1010, 1000),
+        ("2026-08-28", "000001", 900, 900), ("2026-08-31", "000002", 900, 900),
+        ("2026-09-01", "000001", 1000, 1000), ("2026-09-01", "000002", 1000, 1000), ("2026-09-01", "000003", 1000, 1000),
+        ("2026-09-02", "000001", 1030, 1000), ("2026-09-02", "000002", 1010, 1000), ("2026-09-02", "000003", 960, 1000),
+    ])
+    # A duplicate key before the first decision would make an unrestricted read fail, so success proves the restriction.
+    pd.concat([history[history["date"] == "2026-08-28"], history], ignore_index=True).to_parquet(ph_path)
+
+    assert run_growth_shadow(decisions_path=dec_path, price_history_path=ph_path, out_path=out_path) == 2
+
+    expected = build_shadow_ledger(realize_decision_returns(decisions, history))
+    pdt.assert_frame_equal(pd.read_parquet(out_path), expected)
+
+
+def test_run_growth_shadow_pending_when_all_decisions_are_after_history(tmp_path):
+    import pandas as pd
+    import pandas.testing as pdt
+    from src.strategy.growth_shadow import build_shadow_ledger, realize_decision_returns, run_growth_shadow
+
+    dec_path = tmp_path / "topk_decisions.parquet"
+    ph_path = tmp_path / "price_history.parquet"
+    out_path = tmp_path / "growth_shadow.parquet"
+    decisions = _decisions("2026-09-10", [("000001", 0.03), ("000002", 0.02), ("000003", 0.01)])
+    decisions.to_parquet(dec_path)
+    history = _ph([
+        ("2026-09-01", "000001", 1000, 1000), ("2026-09-02", "000002", 1010, 1000),
+    ])
+    history.to_parquet(ph_path)
+
+    expected = build_shadow_ledger(realize_decision_returns(decisions, history))
+    assert run_growth_shadow(decisions_path=dec_path, price_history_path=ph_path, out_path=out_path) == len(expected)
+    pdt.assert_frame_equal(pd.read_parquet(out_path), expected)
+
+
+def test_run_growth_shadow_empty_decisions(tmp_path):
+    import pandas as pd
+    from src.strategy.growth_shadow import run_growth_shadow
+
+    dec_path = tmp_path / "topk_decisions.parquet"
+    ph_path = tmp_path / "price_history.parquet"
+    out_path = tmp_path / "growth_shadow.parquet"
+    _decisions("2026-09-01", []).iloc[0:0].to_parquet(dec_path)
+    _ph([("2026-09-01", "000001", 1000, 1000)]).to_parquet(ph_path)
+
+    assert run_growth_shadow(decisions_path=dec_path, price_history_path=ph_path, out_path=out_path) == 0
+    assert out_path.exists()
+    assert len(pd.read_parquet(out_path)) == 0

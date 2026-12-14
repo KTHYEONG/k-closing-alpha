@@ -65,6 +65,21 @@ def test_dockerfile_keeps_uv_cache_out_of_image() -> None:
     assert "ripgrep" in dockerfile
 
 
+def test_dockerfile_bakes_bytecode_after_final_sync() -> None:
+    from pathlib import Path
+
+    dockerfile = Path("Dockerfile").read_text(encoding="utf-8")
+
+    lines = [line for line in dockerfile.splitlines() if not line.lstrip().startswith("#")]
+    code = "\n".join(lines)
+
+    assert code.index("UV_COMPILE_BYTECODE=1") < code.index("uv sync --frozen")
+    assert "RUN python -m compileall -q src" in lines
+    final_sync = code.rindex("uv sync --frozen --no-dev")
+    compile_step = code.index("RUN python -m compileall -q src")
+    assert final_sync < compile_step < code.index("ARG KCA_CODE_COMMIT")
+
+
 def test_deploy_validates_commit_image_before_moving_latest() -> None:
     from pathlib import Path
 

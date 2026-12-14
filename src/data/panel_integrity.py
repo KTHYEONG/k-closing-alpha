@@ -8,12 +8,15 @@ boundary. Never drops rows: invalid rows carry NaN ``chg_ratio``.
 from __future__ import annotations
 
 import dataclasses
+from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 import numpy as np
 import pandas as pd
+import pyarrow as pa
+import pyarrow.parquet as pq
 
 from src.execution.cost_model import TICK_REFORM_DATE, tick_cost_bp
 from src.strategy.contract import (
@@ -31,8 +34,10 @@ __all__ = [
     "PanelProvenance",
     "assert_price_history_units_clean",
     "heal_price_history_panel",
+    "load_latest_market_breadth",
     "load_price_panel",
     "prepare_price_panel",
+    "read_price_history_since",
 ]
 
 PANEL_INTEGRITY_COLUMNS: frozenset[str] = frozenset(
@@ -251,6 +256,63 @@ def compute_latest_market_breadth(panel: pd.DataFrame, as_of_date: str, *, chang
     if total == 0:
         return float("nan")
     return round((adv - decl) / total, 6)
+
+
+def _date_supports_pushdown(path: Path) -> bool:
+    """True when the stored date field compares with a naive Timestamp filter."""
+    schema = pq.read_schema(path)
+    idx = schema.get_field_index("date")
+    if idx < 0:
+        return False
+    dtype = schema.field(idx).type
+    return bool(pa.types.is_date(dtype) or (pa.types.is_timestamp(dtype) and dtype.tz is None))
+
+
+def read_price_history_since(
+    path: str | Path, *, columns: Sequence[str], first_day: pd.Timestamp | None
+) -> pd.DataFrame:
+    """Read price_history columns, pushing down ``date >= first_day`` for naive temporal dates.
+
+    Raises:
+        FileNotFoundError: When the parquet file does not exist.
+    """
+    file = Path(path)
+    if not file.exists():
+        raise FileNotFoundError(f"price_history parquet not found: {path}")
+    filters = None
+    if first_day is not None and not pd.isna(first_day) and _date_supports_pushdown(file):
+        filters = [("date", ">=", pd.Timestamp(first_day))]
+    return pd.read_parquet(file, columns=list(columns), filters=filters)
+
+
+def load_latest_market_breadth(path: str | Path, as_of_date: str) -> float:
+    """Return breadth of the latest session before ``as_of_date``; equals the full-panel value.
+
+    Raises:
+        FileNotFoundError: When the parquet file does not exist.
+    """
+    file = Path(path)
+    if not file.exists():
+        raise FileNotFoundError(f"price_history parquet not found: {path}")
+    # One open handle keeps dates and prices on the same file even if the panel is atomically replaced.
+    with pq.ParquetFile(file) as parquet:
+        table = parquet.read(columns=["date", "close", "prev_close"])
+    dates = pd.to_datetime(table.column("date").to_pandas(), errors="coerce")
+    prior = dates < pd.Timestamp(as_of_date)
+    if not prior.any():
+        return float("nan")
+    selected = dates == dates[prior].max()
+    day = table.filter(pa.array(selected.to_numpy())).to_pandas()
+    close = pd.to_numeric(day["close"], errors="coerce").to_numpy(dtype=np.float64)
+    prev = pd.to_numeric(day["prev_close"], errors="coerce").to_numpy(dtype=np.float64)
+    frame = pd.DataFrame(
+        {
+            # Reuse the parsed dates: re-parsing one session's strings could infer a different format.
+            "date": dates[selected].to_numpy(),
+            "daily_change_pct": np.asarray(derive_chg_ratio(close, prev), dtype=np.float64),
+        }
+    )
+    return compute_latest_market_breadth(frame, as_of_date)
 
 
 class PanelIntegrityError(ValueError):

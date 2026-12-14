@@ -2584,7 +2584,7 @@ def _run_main_with_mocks(monkeypatch, tmp_path, rows, scanned, eligible, *, with
     def _no_panel(*args, **kwargs):
         raise RuntimeError("no panel")
 
-    monkeypatch.setattr(panel_mod, "load_price_panel", _no_panel)
+    monkeypatch.setattr(panel_mod, "load_latest_market_breadth", _no_panel)
     return asyncio.run(collect.main(force=False))
 
 
@@ -3624,7 +3624,7 @@ def test_collect_main_reads_run_clock_once(tmp_path, monkeypatch) -> None:
     def _no_panel(*args, **kwargs):
         raise RuntimeError("no panel")
 
-    monkeypatch.setattr(panel_mod, "load_price_panel", _no_panel)
+    monkeypatch.setattr(panel_mod, "load_latest_market_breadth", _no_panel)
 
     # When
     asyncio.run(collect.main(force=False))
@@ -3677,12 +3677,18 @@ def test_collect_main_computes_market_breadth_from_panel(tmp_path, monkeypatch) 
     async def _open(_client, _session, _day):
         return True
 
-    # Given: 사전일 3상승 1하락 폭 패널
-    panel = pd.DataFrame({
+    # Given: a prior session with 3 advancers and 1 decliner, stored as a real parquet
+    from src import settings as live_settings
+
+    price_path = tmp_path / "price_history.parquet"
+    monkeypatch.setattr(live_settings, "PRICE_HISTORY_PARQUET_PATH", price_path)
+    assert Path(live_settings.PRICE_HISTORY_PARQUET_PATH).is_relative_to(tmp_path)
+    pd.DataFrame({
         "date": pd.to_datetime(["2026-09-11"] * 4),
         "symbol": ["005930", "000660", "000001", "000002"],
-        "daily_change_pct": [1.0, 2.0, 0.5, -1.0],
-    })
+        "close": [110.0, 120.0, 105.0, 90.0],
+        "prev_close": [100.0, 100.0, 100.0, 100.0],
+    }).to_parquet(price_path)
 
     async def _fake_scan(client_arg, session_arg, **kwargs):
         return [
@@ -3719,9 +3725,6 @@ def test_collect_main_computes_market_breadth_from_panel(tmp_path, monkeypatch) 
     monkeypatch.setattr(collect, "fetch_all_stock_data_sharded", _fake_sharded)
     monkeypatch.setattr(collect, "persist_daily_snapshot", lambda df, snapshot_date=None: len(df))
     monkeypatch.setattr(collect, "_capture_root", lambda: tmp_path / "capture")
-    import src.data.panel_integrity as panel_mod
-
-    monkeypatch.setattr(panel_mod, "load_price_panel", lambda path: (panel, None))
 
     # When
     asyncio.run(collect.main(force=False))

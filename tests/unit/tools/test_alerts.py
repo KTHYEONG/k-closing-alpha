@@ -264,7 +264,7 @@ def _fast_retry(monkeypatch) -> None:
     from src.tools import alerts
 
     monkeypatch.setattr(alerts.settings, "ALERT_RETRY_ATTEMPTS", 3, raising=False)
-    monkeypatch.setattr(alerts.settings, "ALERT_RETRY_BACKOFF_SECONDS", 5.0, raising=False)
+    monkeypatch.setattr(alerts.settings, "ALERT_RETRY_BACKOFF_SECONDS", 0.0, raising=False)
 
 
 def _empty_alert_creds(monkeypatch) -> None:

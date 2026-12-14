@@ -1054,9 +1054,14 @@ def merge_and_adjust(
     prev_trading = pd.Series(pd.NaT, index=merged.index, dtype="datetime64[ns]")
     has_prev = pos > 0
     prev_trading[has_prev] = cal[pos[has_prev] - 1]
-    is_new = pd.Series(
-        [(d, s) in new_keys for d, s in zip(merged["date"], merged["symbol"], strict=True)], index=merged.index
-    )
+    new_dates = pd.to_datetime(new_rows["date"]).unique()
+    positions = np.flatnonzero(merged["date"].isin(new_dates).to_numpy())
+    flags = np.zeros(len(merged), dtype=bool)
+    flags[positions] = [
+        (d, s) in new_keys
+        for d, s in zip(merged["date"].iloc[positions], merged["symbol"].iloc[positions], strict=True)
+    ]
+    is_new = pd.Series(flags, index=merged.index)
     base = pd.to_numeric(merged["prev_close"], errors="coerce").astype("float64")
     event = (
         is_new & (prior_date == prev_trading) & (prior_close > 0) & ((base - prior_close).abs() > PRICE_EVENT_TOLERANCE)

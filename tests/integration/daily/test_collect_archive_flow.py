@@ -308,13 +308,15 @@ def test_collect_main_attaches_market_breadth_from_price_history_panel(monkeypat
     monkeypatch.setattr(collect, "fetch_candidate_stock_list", _fake_scan)
     monkeypatch.setattr(collect, "fetch_all_stock_data", _fake_fetch_all)
 
-    fake_panel = pd.DataFrame({
+    price_path = tmp_path / "price_history.parquet"
+    monkeypatch.setattr(collect.settings, "PRICE_HISTORY_PARQUET_PATH", price_path)
+    assert Path(collect.settings.PRICE_HISTORY_PARQUET_PATH).is_relative_to(tmp_path)
+    pd.DataFrame({
         "date": pd.to_datetime(["2026-09-11", "2026-09-11"]),
         "symbol": ["000001", "000002"],
-        "daily_change_pct": [1.0, -1.0],
-    })
-    import src.data.panel_integrity as panel_integrity_mod
-    monkeypatch.setattr(panel_integrity_mod, "load_price_panel", lambda path: (fake_panel, object()))
+        "close": [110.0, 90.0],
+        "prev_close": [100.0, 100.0],
+    }).to_parquet(price_path)
 
     captured = {}
 
@@ -360,10 +362,10 @@ def test_collect_main_marks_breadth_failed_and_nans_on_panel_load_failure(monkey
 
     import src.data.panel_integrity as panel_integrity_mod
 
-    def _raise(path):
+    def _raise(path, as_of_date):
         raise FileNotFoundError("price_history parquet not found")
 
-    monkeypatch.setattr(panel_integrity_mod, "load_price_panel", _raise)
+    monkeypatch.setattr(panel_integrity_mod, "load_latest_market_breadth", _raise)
 
     captured = {}
 
@@ -409,16 +411,18 @@ def test_collect_main_marks_breadth_failed_when_panel_loads_but_breadth_is_nan(m
     monkeypatch.setattr(collect, "fetch_candidate_stock_list", _fake_scan)
     monkeypatch.setattr(collect, "fetch_all_stock_data", _fake_fetch_all)
 
-    # Given: load_price_panel succeeds (no exception) but every prior-date row is
-    # exactly flat (chg == 0), so compute_latest_market_breadth's real logic
-    # returns NaN via its own total==0 branch, not via a load failure
-    fake_panel = pd.DataFrame({
+    # Given: the price_history parquet loads but every prior-date row is exactly
+    # flat (close == prev_close), so the breadth logic returns NaN via its own
+    # total==0 branch, not via a load failure
+    price_path = tmp_path / "price_history.parquet"
+    monkeypatch.setattr(collect.settings, "PRICE_HISTORY_PARQUET_PATH", price_path)
+    assert Path(collect.settings.PRICE_HISTORY_PARQUET_PATH).is_relative_to(tmp_path)
+    pd.DataFrame({
         "date": pd.to_datetime(["2026-09-11", "2026-09-11"]),
         "symbol": ["000001", "000002"],
-        "daily_change_pct": [0.0, 0.0],
-    })
-    import src.data.panel_integrity as panel_integrity_mod
-    monkeypatch.setattr(panel_integrity_mod, "load_price_panel", lambda path: (fake_panel, object()))
+        "close": [100.0, 100.0],
+        "prev_close": [100.0, 100.0],
+    }).to_parquet(price_path)
 
     captured = {}
 

@@ -1302,10 +1302,9 @@ async def main(force: bool = False) -> None:
             return await fetch_live_vkospi(client, session, pd.Timestamp(snapshot_date), level)
 
         def _load_breadth(as_of: str) -> float:
-            from src.data.panel_integrity import compute_latest_market_breadth, load_price_panel
+            from src.data.panel_integrity import load_latest_market_breadth
 
-            panel, _prov = load_price_panel(settings.PRICE_HISTORY_PARQUET_PATH)
-            return compute_latest_market_breadth(panel, as_of)
+            return load_latest_market_breadth(settings.PRICE_HISTORY_PARQUET_PATH, as_of)
 
         def _completion_clock() -> datetime:
             return datetime.now(ZoneInfo("Asia/Seoul"))

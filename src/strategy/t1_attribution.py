@@ -17,6 +17,7 @@ import pandas as pd
 from src import settings
 from src.config.base import RANK_POOL_PARQUET_NAME
 from src.data.io_utils import atomic_write_parquet
+from src.data.panel_integrity import read_price_history_since
 from src.ml.costaware_topk import compute_net_return
 from src.ml.exit_policy import simulate_take_profit_exit
 from src.ml.retrain_gate import MIN_NAMES_PER_EVAL_DAY
@@ -238,7 +239,8 @@ def run_t1_attribution(
         return 0
     # 야간 전량 재계산: 필요한 컬럼만 읽고 atomic write로 멱등 교체
     pool = pd.read_parquet(src_path, columns=list(POOL_REQUIRED_COLUMNS))
-    ph = pd.read_parquet(ph_path, columns=list(PRICE_REQUIRED_COLUMNS))
+    first_day = pd.to_datetime(pool["decision_date"]).dt.normalize().min()
+    ph = read_price_history_since(ph_path, columns=list(PRICE_REQUIRED_COLUMNS), first_day=first_day)
     ledger = build_attribution_ledger(realize_pool_exit_arms(pool, ph))
     atomic_write_parquet(ledger, dest)
     s = summarize_attribution(ledger)

@@ -425,3 +425,76 @@ def test_attribution_handles_no_pick_days_and_empty_inputs() -> None:
     assert summary["ic_pool_net_days"] == 0 and summary["exit_compare_days"] == 0
     assert math.isnan(summary["ic_pool_net_mean"]) and math.isnan(summary["ic_pool_net_sd"]) and math.isnan(summary["ic_pool_net_t"])
     assert math.isnan(summary["tp_minus_open_mean_bp"]) and math.isnan(summary["tp_minus_open_t"])
+
+
+def _t1_pool_and_history(pool_dates: list[str], history_rows: list[dict]):
+    import pandas as pd
+
+    symbols = ["000001", "000002", "000003", "000004", "000005"]
+    pool = pd.DataFrame({
+        "decision_date": [d for d in pool_dates for _ in symbols],
+        "symbol": symbols * len(pool_dates),
+        "pred": [0.05, 0.04, 0.03, 0.02, 0.01] * len(pool_dates),
+        "tick_cost_bp": [0.0] * (5 * len(pool_dates)),
+        "admitted": [True, True, True, True, False] * len(pool_dates),
+        "selected": [True, True, True, False, False] * len(pool_dates),
+        "model_version": ["KCA-TOPK-COSTAWARE-001@2026-09-04 00:00:00@UNKNOWN"] * (5 * len(pool_dates)),
+    })
+    return pool, pd.DataFrame(history_rows).assign(date=lambda d: pd.to_datetime(d["date"]))
+
+
+def _t1_bars(day: str, opens: list[float], closes: list[float]) -> list[dict]:
+    symbols = ["000001", "000002", "000003", "000004", "000005"]
+    return [
+        {"date": day, "symbol": s, "open": o, "high": max(o, c), "close": c}
+        for s, o, c in zip(symbols, opens, closes, strict=True)
+    ]
+
+
+def test_run_t1_attribution_ignores_history_before_first_decision(tmp_path) -> None:
+    import pandas as pd
+    import pandas.testing as pdt
+
+    from src.strategy.t1_attribution import build_attribution_ledger, realize_pool_exit_arms, run_t1_attribution
+
+    pool, history = _t1_pool_and_history(
+        ["2026-09-10", "2026-09-11"],
+        _t1_bars("2026-09-08", [9_000.0] * 5, [9_000.0] * 5)
+        + _t1_bars("2026-09-10", [10_000.0] * 5, [10_000.0] * 5)
+        + _t1_bars("2026-09-11", [10_300.0, 10_200.0, 10_100.0, 10_000.0, 9_900.0], [10_100.0, 9_900.0, 10_000.0, 9_800.0, 9_700.0]),
+    )
+    pool_path = tmp_path / "rank_pool_predictions.parquet"
+    ph_path = tmp_path / "price_history.parquet"
+    out_path = tmp_path / "t1_attribution.parquet"
+    pool.to_parquet(pool_path)
+    # A duplicate key before the first decision would make an unrestricted read fail, so success proves the restriction.
+    pd.concat([history.iloc[[0]], history], ignore_index=True).to_parquet(ph_path)
+
+    assert run_t1_attribution(pool_path, ph_path, out_path) == 2
+
+    expected = build_attribution_ledger(realize_pool_exit_arms(pool, history))
+    pdt.assert_frame_equal(pd.read_parquet(out_path), expected)
+
+
+def test_run_t1_attribution_pending_when_all_decisions_are_after_history(tmp_path) -> None:
+    import pandas as pd
+    import pandas.testing as pdt
+
+    from src.strategy.t1_attribution import build_attribution_ledger, realize_pool_exit_arms, run_t1_attribution
+
+    pool, history = _t1_pool_and_history(
+        ["2026-09-14"],
+        _t1_bars("2026-09-10", [10_000.0] * 5, [10_000.0] * 5),
+    )
+    pool_path = tmp_path / "rank_pool_predictions.parquet"
+    ph_path = tmp_path / "price_history.parquet"
+    out_path = tmp_path / "t1_attribution.parquet"
+    pool.to_parquet(pool_path)
+    history.to_parquet(ph_path)
+
+    assert run_t1_attribution(pool_path, ph_path, out_path) == 1
+
+    ledger = pd.read_parquet(out_path)
+    expected = build_attribution_ledger(realize_pool_exit_arms(pool, history))
+    pdt.assert_frame_equal(ledger, expected)
+    assert set(ledger["day_status"]) == {"PENDING"}
