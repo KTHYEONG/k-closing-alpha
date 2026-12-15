@@ -11,6 +11,8 @@ from dataclasses import dataclass
 import numpy as np
 import pandas as pd
 
+from src.utils.frame_codes import rolling_by_contiguous_group
+
 # Index columns and their T-1 lag suffix; the lag is the unshifted previous trading date.
 INDEX_FEATURE_COLS: tuple[str, ...] = ("kospi_pct", "kosdaq_pct", "v_kospi")
 
@@ -186,6 +188,9 @@ def _history_rolls(history: pd.DataFrame) -> pd.DataFrame:
     turnover = tv / d["market_cap_100m"].clip(lower=1e-6)
 
     def roll(series: pd.Series) -> pd.Series:
+        fast = rolling_by_contiguous_group(series, d["symbol"], HISTORY_WINDOW, _HISTORY_MIN_PERIODS, "mean")
+        if fast is not None:
+            return fast
         return series.groupby(d["symbol"]).transform(
             lambda x: x.rolling(HISTORY_WINDOW, min_periods=_HISTORY_MIN_PERIODS).mean()
         )

@@ -513,3 +513,49 @@ def test_compute_topk_history_features_ignores_input_row_order() -> None:
         compute_topk_history_features(panel), compute_topk_history_features(shuffled), check_exact=True
     )
     assert compute_topk_history_features(panel.iloc[:1]).shape[0] == 1
+
+
+def test_topk_history_features_fast_path_exact(monkeypatch) -> None:
+    import pandas as pd
+
+    from src.ml import history_features as hf
+    from src.ml.topk_history_features import compute_topk_history_features
+
+    panel = _panel(n_days=60, symbols=("000001", "000002", "000003"))
+    original = hf.rolling_by_contiguous_group
+    outcomes: list[bool] = []
+
+    def spy(*args, **kwargs):
+        out = original(*args, **kwargs)
+        outcomes.append(out is not None)
+        return out
+
+    monkeypatch.setattr(hf, "rolling_by_contiguous_group", spy)
+    fast = compute_topk_history_features(panel)
+    assert outcomes and all(outcomes)
+
+    monkeypatch.setattr(hf, "rolling_by_contiguous_group", lambda *args, **kwargs: None)
+    fallback = compute_topk_history_features(panel)
+
+    pd.testing.assert_frame_equal(fast, fallback, check_exact=True)
+
+
+def test_topk_history_features_missing_symbol_falls_back_and_matches_old(monkeypatch) -> None:
+    import numpy as np
+    import pandas as pd
+
+    from src.ml import history_features as hf
+    from src.ml.topk_history_features import compute_topk_history_features
+
+    panel = _panel(n_days=60, symbols=("000001", "000002", "000003"))
+    panel = panel.drop(index=[5, 6, 40]).reset_index(drop=True)
+    panel.loc[10:14, "inst_netbuy"] = np.nan
+    panel.loc[panel["symbol"] == "000002", "close"] = np.nan
+    panel["symbol"] = panel["symbol"].astype(object)
+    panel.loc[panel.index[-1], "symbol"] = np.nan
+
+    result = compute_topk_history_features(panel)
+    monkeypatch.setattr(hf, "rolling_by_contiguous_group", lambda *args, **kwargs: None)
+    fallback = compute_topk_history_features(panel)
+
+    pd.testing.assert_frame_equal(result, fallback, check_exact=True)

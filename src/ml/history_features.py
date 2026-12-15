@@ -7,6 +7,7 @@ import numpy as np
 import pandas as pd
 
 from src.strategy.contract import DEFAULT_REALIZED_VOL
+from src.utils.frame_codes import rolling_by_contiguous_group
 
 HISTORY_FEATURE_COLUMNS: tuple[str, ...] = (
     "ret_5d",
@@ -53,6 +54,9 @@ def load_price_history(path: str | os.PathLike[str]) -> pd.DataFrame:
 
 
 def _group_rolling(series: pd.Series, labels: pd.Series, window: int, min_periods: int, func: str) -> pd.Series:
+    fast = rolling_by_contiguous_group(series, labels.to_numpy(), window, min_periods, func)
+    if fast is not None:
+        return fast
     # vectorized groupby rolling
     grouped = series.groupby(labels.to_numpy(), sort=False)
     rolled = grouped.rolling(window=window, min_periods=min_periods)

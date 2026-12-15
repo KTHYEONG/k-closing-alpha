@@ -320,3 +320,37 @@ def test_price_history_parquet_path_setting() -> None:
     path = settings.PRICE_HISTORY_PARQUET_PATH
     assert path.name == "price_history.parquet"
     assert path.parent.name == "history"
+
+
+def _multi_symbol_frame() -> tuple[pd.Series, pd.Series]:
+    import numpy as np
+
+    rng = np.random.default_rng(7)
+    symbols = np.repeat(["000100", "000200", "000300"], [30, 12, 2])
+    values = rng.normal(0.0, 1.0, len(symbols))
+    values[[4, 9]] = np.nan
+    return pd.Series(values, name="x"), pd.Series(symbols)
+
+
+def test_group_rolling_fast_equals_fallback(monkeypatch) -> None:
+    from src.ml import history_features as hf
+
+    series, labels = _multi_symbol_frame()
+    fast = hf._group_rolling(series, labels, 5, 3, "mean")
+    monkeypatch.setattr(hf, "rolling_by_contiguous_group", lambda *args: None)
+    fallback = hf._group_rolling(series, labels, 5, 3, "mean")
+
+    pd.testing.assert_series_equal(fast, fallback, check_exact=True)
+
+
+def test_group_rolling_noncontiguous_uses_fallback() -> None:
+    from src.ml.history_features import _group_rolling
+
+    series = pd.Series([1.0, 2.0, 3.0, 4.0, 5.0, 6.0])
+    labels = pd.Series(["a", "b", "a", "b", "a", "b"])
+
+    out = _group_rolling(series, labels, 2, 1, "sum")
+    expected = series.groupby(labels.to_numpy(), sort=False).rolling(2, min_periods=1).sum()
+    expected = expected.droplevel(0).reindex(series.index)
+
+    pd.testing.assert_series_equal(out, expected, check_exact=True)

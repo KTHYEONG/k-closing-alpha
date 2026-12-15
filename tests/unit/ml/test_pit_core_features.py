@@ -159,3 +159,20 @@ def test_latest_index_lag_rejects_missing_index_column() -> None:
     ph = _panel().drop(columns=["v_kospi"])
     with pytest.raises(ValueError, match="missing index columns"):
         core.latest_index_lag(ph)
+
+
+def test_history_rolls_fast_equals_fallback(monkeypatch) -> None:
+    import pandas as pd
+
+    ph = _panel(n_dates=60).sort_values(["symbol", "date"]).reset_index(drop=True)
+    ph.loc[7, "prev_close"] = np.nan
+    ph.loc[ph.index[-3], "trade_value_100m"] = np.nan
+
+    fast_core = core.core_history_features(ph)
+    fast_latest = core.latest_core_history(ph)
+    monkeypatch.setattr(core, "rolling_by_contiguous_group", lambda *args: None)
+    fallback_core = core.core_history_features(ph)
+    fallback_latest = core.latest_core_history(ph)
+
+    pd.testing.assert_frame_equal(fast_core, fallback_core, check_exact=True)
+    pd.testing.assert_frame_equal(fast_latest, fallback_latest, check_exact=True)
