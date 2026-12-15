@@ -2,8 +2,12 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import logging
 import os
+import resource
+import time
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
@@ -94,6 +98,26 @@ def _publish_bundle(
     path = save_production_bundle(bundle, export_dir=live_dir)
     append_retrain_record(registry_path, build_retrain_record(outcome=outcome, bundle=bundle, bundle_path=path, agreement=agreement, reasons=(), attempted_at=attempted_at, code_commit=resolve_code_commit_env()))
     logger.info("[EVAL] stage=train_ranker_bundle path=%s top_k=%s train_start=%s trained_at=%s outcome=%s", path, bundle.get("top_k"), bundle.get("train_start"), bundle.get("trained_at"), outcome)
+
+
+def _peak_rss_mb() -> int:
+    """Return the process peak resident set size in MiB (ru_maxrss is KiB on Linux)."""
+    return resource.getrusage(resource.RUSAGE_SELF).ru_maxrss // 1024
+
+
+@contextlib.contextmanager
+def _timed_step(step: str) -> Iterator[None]:
+    """Log one [SYS] line per retrain stage with its wall time and process peak RSS, FAIL on exception."""
+    started = time.perf_counter()
+    status = "FAIL"
+    try:
+        yield
+        status = "OK"
+    finally:
+        logger.info(
+            "[SYS] stage=retrain_step step=%s status=%s seconds=%.1f peak_rss_mb=%d",
+            step, status, time.perf_counter() - started, _peak_rss_mb(),
+        )
 
 
 def main(argv: list[str] | None = None) -> None:
@@ -206,45 +230,53 @@ def main(argv: list[str] | None = None) -> None:
         from src.strategy.store import strategy_values
         from src.utils.memory import release_free_memory
 
-        if not os.path.exists(settings.PRICE_HISTORY_PARQUET_PATH):
-            raise ValueError(f"price_history not found: {settings.PRICE_HISTORY_PARQUET_PATH}")
-        ph, market_dates, d_to_idx = load_and_prepare_price_history(settings.PRICE_HISTORY_PARQUET_PATH)
-        last_day = pd.Timestamp(ph["date"].max()).normalize()
-        through = pd.Timestamp(market_dates[max(d_to_idx[last_day] - 1, 0)])
-        extend_pit_store(pit_store_dir(), through=through)
-        store = read_pit_store(pit_store_dir())
-        # Only store rows receive h_* features, so earlier history is dead weight in the 6 GB container.
-        history_start = pd.Timestamp(store["date"].min()) - pd.Timedelta(days=HISTORY_LOOKBACK_CALENDAR_DAYS)
-        raw_history = pd.read_parquet(
-            settings.PRICE_HISTORY_PARQUET_PATH, columns=list(CORE_HISTORY_COLUMNS), filters=[("date", ">=", history_start)]
-        )
-        release_free_memory()  # the filtered read leaves its full Arrow buffers in the pool
-        values = strategy_values()
-        frame = build_core_training_frame(
-            ph, market_dates, d_to_idx, store=store, raw_history=raw_history, label_clip=values.label_clip,
-        )
-        bundle = train_core_bundle(frame, model_params=values.ranker_model_params, seeds=values.ranker_seeds)
-        bundle["trained_at"] = pd.Timestamp.now(tz="Asia/Seoul").isoformat(timespec="seconds")
+        with _timed_step("load_price_history"):
+            if not os.path.exists(settings.PRICE_HISTORY_PARQUET_PATH):
+                raise ValueError(f"price_history not found: {settings.PRICE_HISTORY_PARQUET_PATH}")
+            ph, market_dates, d_to_idx = load_and_prepare_price_history(settings.PRICE_HISTORY_PARQUET_PATH)
+        with _timed_step("extend_pit_store"):
+            last_day = pd.Timestamp(ph["date"].max()).normalize()
+            through = pd.Timestamp(market_dates[max(d_to_idx[last_day] - 1, 0)])
+            extend_pit_store(pit_store_dir(), through=through)
+        with _timed_step("read_pit_store"):
+            store = read_pit_store(pit_store_dir())
+        with _timed_step("read_raw_history"):
+            # Only store rows receive h_* features, so earlier history is dead weight in the 6 GB container.
+            history_start = pd.Timestamp(store["date"].min()) - pd.Timedelta(days=HISTORY_LOOKBACK_CALENDAR_DAYS)
+            raw_history = pd.read_parquet(
+                settings.PRICE_HISTORY_PARQUET_PATH, columns=list(CORE_HISTORY_COLUMNS), filters=[("date", ">=", history_start)]
+            )
+            release_free_memory()  # the filtered read leaves its full Arrow buffers in the pool
+        with _timed_step("build_core_training_frame"):
+            values = strategy_values()
+            frame = build_core_training_frame(
+                ph, market_dates, d_to_idx, store=store, raw_history=raw_history, label_clip=values.label_clip,
+            )
+        with _timed_step("train_core_bundle"):
+            bundle = train_core_bundle(frame, model_params=values.ranker_model_params, seeds=values.ranker_seeds)
+            bundle["trained_at"] = pd.Timestamp.now(tz="Asia/Seoul").isoformat(timespec="seconds")
         attempted_at = pd.Timestamp.now(tz="Asia/Seoul")
         live_dir = os.path.join(args.export_dir, "topk_ranker")
         verdict = None
-        if not args.skip_promotion_gate:
-            verdict = evaluate_retrain_promotion(
-                bundle, load_current_bundle(live_dir), build_core_gate_eval_frame(frame),
-                pit_gate=PitGateConfig(mode=PitGateMode.OFF),
-            )
-            bundle[PIT_CERTIFICATION_BUNDLE_KEY] = pit_certification_metadata(
-                None, gate_mode="off", gate_status=verdict.pit_status, gate_reasons=verdict.pit_reasons,
-            )
-            logger.info(
-                "[EVAL] stage=retrain_promotion_gate promote=%s agreement=%s reasons=%s",
-                verdict.promote, verdict.agreement, list(verdict.reasons),
-            )
-        else:
-            bundle[PIT_CERTIFICATION_BUNDLE_KEY] = pit_certification_metadata(
-                None, gate_mode="off", gate_status="UNGATED", gate_reasons=(),
-            )
-        _publish_bundle(bundle, live_dir=live_dir, verdict=verdict, attempted_at=attempted_at)
+        with _timed_step("promotion_gate"):
+            if not args.skip_promotion_gate:
+                verdict = evaluate_retrain_promotion(
+                    bundle, load_current_bundle(live_dir), build_core_gate_eval_frame(frame),
+                    pit_gate=PitGateConfig(mode=PitGateMode.OFF),
+                )
+                bundle[PIT_CERTIFICATION_BUNDLE_KEY] = pit_certification_metadata(
+                    None, gate_mode="off", gate_status=verdict.pit_status, gate_reasons=verdict.pit_reasons,
+                )
+                logger.info(
+                    "[EVAL] stage=retrain_promotion_gate promote=%s agreement=%s reasons=%s",
+                    verdict.promote, verdict.agreement, list(verdict.reasons),
+                )
+            else:
+                bundle[PIT_CERTIFICATION_BUNDLE_KEY] = pit_certification_metadata(
+                    None, gate_mode="off", gate_status="UNGATED", gate_reasons=(),
+                )
+        with _timed_step("publish_bundle"):
+            _publish_bundle(bundle, live_dir=live_dir, verdict=verdict, attempted_at=attempted_at)
         return
 
     if args.ranker_topk_research:

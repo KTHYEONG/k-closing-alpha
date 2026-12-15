@@ -1319,3 +1319,68 @@ def test_retrain_train_core_bundle_missing_price_history_raises(tmp_path, monkey
 
     with pytest.raises(ValueError, match="price_history not found"):
         main(["--train-core-bundle", "--export-dir", str(tmp_path)])
+
+
+def test_timed_step_logs_one_ok_line(caplog) -> None:
+    import logging
+    import re
+
+    from src.ml.retrain import _timed_step
+
+    caplog.set_level(logging.INFO, logger="src.ml.retrain")
+    with _timed_step("x"):
+        pass
+
+    pattern = re.compile(r"^\[SYS\] stage=retrain_step step=x status=OK seconds=\d+\.\d peak_rss_mb=\d+$")
+    lines = [m for m in caplog.messages if m.startswith("[SYS] stage=retrain_step")]
+    assert len(lines) == 1
+    assert pattern.match(lines[0])
+
+
+def test_timed_step_logs_fail_and_reraises(caplog) -> None:
+    import logging
+
+    from src.ml.retrain import _timed_step
+
+    caplog.set_level(logging.INFO, logger="src.ml.retrain")
+    with pytest.raises(ValueError, match="boom"), _timed_step("x"):
+        raise ValueError("boom")
+
+    lines = [m for m in caplog.messages if m.startswith("[SYS] stage=retrain_step")]
+    assert len(lines) == 1
+    assert "step=x status=FAIL" in lines[0]
+
+
+def test_timed_step_seconds_uses_elapsed_time(caplog, monkeypatch) -> None:
+    import logging
+
+    import src.ml.retrain as mod
+
+    ticks = iter([10.0, 12.34])
+    monkeypatch.setattr(mod.time, "perf_counter", lambda: next(ticks))
+    caplog.set_level(logging.INFO, logger="src.ml.retrain")
+    with mod._timed_step("x"):
+        pass
+
+    lines = [m for m in caplog.messages if m.startswith("[SYS] stage=retrain_step")]
+    assert "seconds=2.3" in lines[0]
+
+
+def test_train_core_bundle_branch_logs_every_step_in_order(tmp_path, monkeypatch, caplog) -> None:
+    import json
+    import logging
+    import re
+
+    caplog.set_level(logging.INFO, logger="src.ml.retrain")
+    mod_, saved = _stage_core_branch(tmp_path, monkeypatch, live=None)
+
+    mod_.main(["--train-core-bundle", "--skip-promotion-gate", "--export-dir", str(tmp_path)])
+
+    steps = [re.search(r"step=(\w+) status=OK", m).group(1) for m in caplog.messages if "stage=retrain_step" in m]
+    assert steps == [
+        "load_price_history", "extend_pit_store", "read_pit_store", "read_raw_history",
+        "build_core_training_frame", "train_core_bundle", "promotion_gate", "publish_bundle",
+    ]
+    assert saved == [str(tmp_path / "topk_ranker")]
+    rows = [json.loads(line) for line in (tmp_path / "topk_ranker" / "retrain_registry.jsonl").read_text(encoding="utf-8").splitlines()]
+    assert [row["outcome"] for row in rows] == ["PROMOTED_UNGATED"]
