@@ -13,7 +13,7 @@ import functools
 import logging
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 from enum import StrEnum
 from pathlib import Path
 from typing import Any
@@ -444,23 +444,22 @@ def _zero_qty_entry_order(decision_date: str, symbol: str, placed_at: pd.Timesta
     )
 
 
+def _normalize_kst_date(value: object) -> str:
+    if isinstance(value, datetime) and value.tzinfo is not None:
+        return str(pd.Timestamp(value).tz_convert("Asia/Seoul").strftime("%Y-%m-%d"))
+    if isinstance(value, str) and (value.endswith(("Z", "z")) or "+" in value[10:] or "-" in value[10:]):
+        return str(pd.Timestamp(value).tz_convert("Asia/Seoul").strftime("%Y-%m-%d"))
+    return str(value)[:10]
+
+
 def _entry_already_recorded(orders: pd.DataFrame, decision_date: str) -> bool:
-    """Return True when the orders ledger already holds an entry row for decision_date.
-
-    Entry runs are triggered twice per day (finalize-close ExecStopPost chain and a backstop timer); any entry
-    row, whatever its status, marks the decision as booked.
-
-    Args:
-        orders: Orders ledger as loaded by PaperLedger.load("orders"); may be empty.
-        decision_date: Decision date "YYYY-MM-DD".
-
-    Returns:
-        False for an empty frame; otherwise whether any row has decision_date == decision_date and
-        reason == "entry", compared exactly as stored (no dtype normalization).
-    """
-    if orders.empty:
+    """Return True when the orders ledger already holds an entry row for decision_date."""
+    if orders is None or orders.empty:
         return False
-    return bool(((orders["decision_date"] == decision_date) & (orders["reason"] == "entry")).any())
+    target = _normalize_kst_date(decision_date)
+    dates = orders["decision_date"].map(_normalize_kst_date)
+    reasons = orders["reason"].astype(str)
+    return bool(((dates == target) & (reasons == "entry")).any())
 
 
 def _fill_row(fill: PaperFill, order: PaperOrder) -> dict[str, Any]:

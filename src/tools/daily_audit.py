@@ -48,6 +48,7 @@ from src.daily.archive import fetch_archive_snapshot
 from src.daily.archive_intraday import resolve_previous_archive_date
 from src.daily.auction_capture import NO_OPEN_TRADE_REASON, close_rounds, program_rounds
 from src.daily.postclose_snapshot import POSTCLOSE_REASON
+from src.daily.sector_minute import SECTOR_MINUTE_DATASET
 from src.data.altdata_health import AltdataVerdict, altdata_verdict
 from src.data.capture_contracts import (
     SEOUL,
@@ -66,6 +67,8 @@ from src.data.capture_store import (
 )
 from src.data.intraday_store import intraday_partition_path, tick_partition_path
 from src.data.io_utils import atomic_write_text
+from src.data.partition_eviction import is_evicted
+from src.data.research_store import research_partition_path
 from src.data.session_calendar import SessionKind, resolve_session_day
 from src.data.tick_bar_consistency import (
     CERTIFIED_SOURCE_DIFF_MAX_SHARE,
@@ -529,22 +532,20 @@ def _audit_premarket_book(manifests: Sequence[CaptureManifest]) -> list[str]:
 
 
 def _audit_market_context(manifests: Sequence[CaptureManifest]) -> list[str]:
-    """Audit the post-close market-context manifests for presence and failed requests.
-
-    Args:
-        manifests: Verified manifests of the audited date.
-
-    Returns:
-        Issue strings ``collection:market_context:<count>:<reason>`` with reasons
-        missing (no market-context manifest) or failed (FAILED entries).
-    """
+    """Audit post-close market-context manifests for missing, failed, and deadline-partial entries."""
     terminal = [m for m in manifests if m.context.capture_reason == "market-context"]
     if not terminal:
         return [_collection_issue("market_context", 0, "missing")]
     failed = sum(1 for m in terminal for e in m.entries if e.status is CaptureStatus.FAILED)
-    if failed:
-        return [_collection_issue("market_context", failed, "failed")]
-    return []
+    partial_deadline = sum(
+        1 for m in terminal for e in m.entries if e.status is CaptureStatus.PARTIAL and e.reason == "deadline"
+    )
+    issues: list[str] = []
+    if failed > 0:
+        issues.append(_collection_issue("market_context", failed, "failed"))
+    if partial_deadline > 0:
+        issues.append(_collection_issue("market_context", partial_deadline, "partial_deadline"))
+    return issues
 
 
 def audit_collection_manifests(
@@ -612,6 +613,35 @@ def audit_collection_manifests(
         issues.extend(_audit_premarket_book(manifests))
         issues.extend(_audit_market_context(manifests))
     issues.extend(_audit_slow_data(manifests, trading_date, audit_at))
+    return tuple(issues)
+
+def _resolve_sector_minute_target_date(snapshot_date: str) -> str | None:
+    prev_1 = resolve_previous_archive_date(snapshot_date)
+    if prev_1 is None:
+        return None
+    return resolve_previous_archive_date(prev_1)
+
+
+def audit_sector_minute(
+    snapshot_date: str,
+    *,
+    previous_trading_date: str | None = None,
+    outcomes: Mapping[str, str] | None = None,
+) -> tuple[str, ...]:
+    """Audit morning sector_minute outcome and D-2 research partition presence."""
+    day_outcomes = outcomes if outcomes is not None else load_run_outcomes(snapshot_date)
+    issues: list[str] = []
+    if day_outcomes.get("sector_minute") == RUN_OUTCOME_DEGRADED:
+        issues.append(_collection_issue("sector_minute", 1, "degraded"))
+    previous = (
+        previous_trading_date
+        if previous_trading_date is not None
+        else _resolve_sector_minute_target_date(snapshot_date)
+    )
+    if previous is not None:
+        path = research_partition_path(SECTOR_MINUTE_DATASET, previous)
+        if not path.exists() and not is_evicted(path):
+            issues.append(_collection_issue("sector_minute", 0, "missing_partition"))
     return tuple(issues)
 
 
@@ -2307,6 +2337,13 @@ def run_daily_audit(
         exhausted_detail = ExtendedExhaustedAudit((), ())
     info_lines = (*info_lines, *exhausted_detail.info_lines)
     collection_issues = (*collection_issues, *exhausted_detail.issues)
+    if day_kind != DAY_HOLIDAY and session_day.kind is SessionKind.STANDARD:
+        try:
+            sector_issues = audit_sector_minute(snapshot_date)
+        except (OSError, ValueError) as exc:
+            logger.warning("[DATA] stage=daily_audit sector_minute_audit=UNAVAILABLE reason=%s", type(exc).__name__)
+            sector_issues = (_collection_issue("sector_minute", 1, "audit_error"),)
+        collection_issues = (*collection_issues, *sector_issues)
     if exhausted_detail.issues:
         logger.warning(
             "[DATA] stage=daily_audit exhausted_detail=%s",

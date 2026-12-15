@@ -464,6 +464,212 @@ def test_nav_mtm_treats_lots_filled_on_the_snapshot_date_as_marked_at_entry() ->
     assert int(row["nav_mtm"]) == int(row["nav"])
 
 
+def test_assert_nav_conservation_rejects_drift() -> None:
+    import pytest
+
+    from src.execution.paper_broker import _assert_nav_conservation
+
+    valid = {
+        "seed_capital": 10_000_000,
+        "cash": 9_500_000,
+        "open_cost_basis": 530_000,
+        "open_buy_fees": 1_000,
+        "realized_net_pnl": 31_000,
+        "nav": 10_030_000,
+        "open_market_value": 540_000,
+        "nav_mtm": 10_040_000,
+    }
+    _assert_nav_conservation(**valid)
+
+    for key in ("nav", "cash", "seed_capital", "nav_mtm"):
+        drifted = dict(valid)
+        drifted[key] = valid[key] + 1
+        with pytest.raises(ValueError, match="conservation violated"):
+            _assert_nav_conservation(**drifted)
+
+
+def test_build_nav_snapshot_conserves_across_open_and_closed_lots() -> None:
+    import pandas as pd
+
+    from src.execution.paper_broker import build_nav_snapshot
+
+    kst = "Asia/Seoul"
+    fills = pd.DataFrame([
+        {
+            "order_id": "2026-09-10:005930:entry",
+            "symbol": "005930",
+            "side": "buy",
+            "qty": 10,
+            "fill_price": 70_000,
+            "filled_at": pd.Timestamp("2026-09-10 15:30:20", tz=kst),
+            "decision_date": "2026-09-10",
+            "trigger": "auction_close",
+            "entry_order_id": None,
+        },
+        {
+            "order_id": "2026-09-10:005930:entry:exit:2026-09-11",
+            "symbol": "005930",
+            "side": "sell",
+            "qty": 10,
+            "fill_price": 73_600,
+            "filled_at": pd.Timestamp("2026-09-11 09:31:00", tz=kst),
+            "decision_date": "2026-09-11",
+            "trigger": "limit",
+            "entry_order_id": "2026-09-10:005930:entry",
+        },
+        {
+            "order_id": "2026-09-11:000660:entry",
+            "symbol": "000660",
+            "side": "buy",
+            "qty": 5,
+            "fill_price": 100_000,
+            "filled_at": pd.Timestamp("2026-09-11 15:30:20", tz=kst),
+            "decision_date": "2026-09-11",
+            "trigger": "auction_close",
+            "entry_order_id": None,
+        },
+        {
+            "order_id": "2026-09-11:035420:entry",
+            "symbol": "035420",
+            "side": "buy",
+            "qty": 4,
+            "fill_price": 200_000,
+            "filled_at": pd.Timestamp("2026-09-11 15:30:20", tz=kst),
+            "decision_date": "2026-09-11",
+            "trigger": "auction_close",
+            "entry_order_id": None,
+        },
+    ])
+
+    row = build_nav_snapshot(
+        fills,
+        seed_capital=10_000_000,
+        as_of_date="2026-09-12",
+        marks={"000660": 104_000},
+    ).iloc[0]
+
+    assert int(row["n_closed_trades"]) == 1
+    assert int(row["n_open_positions"]) == 2
+    assert int(row["n_open_unmarked"]) == 1
+    assert int(row["nav"]) == int(row["seed_capital"]) + int(row["realized_net_pnl"]) - int(row["open_buy_fees"])
+    assert int(row["nav"]) == int(row["cash"]) + int(row["open_cost_basis"])
+    assert int(row["nav_mtm"]) == int(row["cash"]) + int(row["open_market_value"])
+
+
+def test_build_nav_snapshot_rejects_duplicate_buy_conservation_violation() -> None:
+    import pandas as pd
+    import pytest
+
+    from src.execution.paper_broker import build_nav_snapshot
+
+    kst = "Asia/Seoul"
+    corrupt_fills = pd.DataFrame([
+        {
+            "order_id": "dup-buy",
+            "symbol": "005930",
+            "side": "buy",
+            "qty": 10,
+            "fill_price": 70_000,
+            "filled_at": pd.Timestamp("2026-09-10 15:30:20", tz=kst),
+            "decision_date": "2026-09-10",
+            "trigger": "auction_close",
+            "entry_order_id": None,
+        },
+        {
+            "order_id": "dup-buy",
+            "symbol": "005930",
+            "side": "buy",
+            "qty": 10,
+            "fill_price": 70_000,
+            "filled_at": pd.Timestamp("2026-09-10 15:30:21", tz=kst),
+            "decision_date": "2026-09-10",
+            "trigger": "auction_close",
+            "entry_order_id": None,
+        },
+        {
+            "order_id": "dup-sell",
+            "symbol": "005930",
+            "side": "sell",
+            "qty": 10,
+            "fill_price": 73_600,
+            "filled_at": pd.Timestamp("2026-09-11 09:31:00", tz=kst),
+            "decision_date": "2026-09-11",
+            "trigger": "limit",
+            "entry_order_id": "dup-buy",
+        },
+    ])
+
+    with pytest.raises(ValueError, match="conservation violated"):
+        build_nav_snapshot(corrupt_fills, seed_capital=10_000_000, as_of_date="2026-09-11")
+
+
+def test_refresh_trade_ledgers_aborts_before_mutating_trades_on_nav_violation(tmp_path) -> None:
+    import pandas as pd
+    import pytest
+
+    from src.execution.paper_broker import PaperLedger, refresh_trade_ledgers
+
+    kst = "Asia/Seoul"
+    buy1 = {
+        "order_id": "2026-09-10:005930:entry",
+        "symbol": "005930",
+        "side": "buy",
+        "qty": 10,
+        "fill_price": 70_000,
+        "filled_at": pd.Timestamp("2026-09-10 15:30:20", tz=kst),
+        "decision_date": "2026-09-10",
+        "trigger": "auction_close",
+        "entry_order_id": None,
+    }
+    sell1 = {
+        "order_id": "2026-09-10:005930:entry:exit:2026-09-11",
+        "symbol": "005930",
+        "side": "sell",
+        "qty": 10,
+        "fill_price": 73_600,
+        "filled_at": pd.Timestamp("2026-09-11 09:31:00", tz=kst),
+        "decision_date": "2026-09-11",
+        "trigger": "limit",
+        "entry_order_id": "2026-09-10:005930:entry",
+    }
+    ledger = PaperLedger(root=tmp_path)
+    ledger.record([buy1, sell1], kind="fills")
+    assert refresh_trade_ledgers(ledger, seed_capital=10_000_000, as_of_date="2026-09-11") == 1
+    before_trades = ledger.load("trades").copy()
+
+    # Corrupt fills parquet with a second round-trip AND a duplicate buy order_id so build_round_trips
+    # succeeds (2 trips) while build_nav_snapshot fails conservation before trades is rewritten.
+    buy2 = {
+        "order_id": "dup-buy",
+        "symbol": "000660",
+        "side": "buy",
+        "qty": 5,
+        "fill_price": 100_000,
+        "filled_at": pd.Timestamp("2026-09-11 15:30:20", tz=kst),
+        "decision_date": "2026-09-11",
+        "trigger": "auction_close",
+        "entry_order_id": None,
+    }
+    buy2_dup = dict(buy2, filled_at=pd.Timestamp("2026-09-11 15:30:21", tz=kst))
+    sell2 = {
+        "order_id": "dup-sell",
+        "symbol": "000660",
+        "side": "sell",
+        "qty": 5,
+        "fill_price": 102_000,
+        "filled_at": pd.Timestamp("2026-09-12 09:31:00", tz=kst),
+        "decision_date": "2026-09-12",
+        "trigger": "limit",
+        "entry_order_id": "dup-buy",
+    }
+    pd.DataFrame([buy1, sell1, buy2, buy2_dup, sell2]).to_parquet(tmp_path / "fills.parquet", index=False)
+
+    with pytest.raises(ValueError, match="conservation violated"):
+        refresh_trade_ledgers(ledger, seed_capital=10_000_000, as_of_date="2026-09-12")
+
+    pd.testing.assert_frame_equal(ledger.load("trades"), before_trades)
+
+
 def test_refresh_trade_ledgers_writes_trades_and_nav_idempotently(tmp_path) -> None:
     import pandas as pd
     import pytest

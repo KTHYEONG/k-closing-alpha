@@ -2720,6 +2720,34 @@ def test_entry_already_recorded_truth_table() -> None:
     assert _entry_already_recorded(recorded, "2026-09-10") is True
 
 
+def test_entry_already_recorded_normalizes_date_dtypes() -> None:
+    from datetime import date
+
+    import pandas as pd
+
+    from src.daily.paper_trade import _entry_already_recorded
+
+    samples = [
+        pd.DataFrame({"decision_date": ["2026-12-15"], "reason": ["entry"]}),
+        pd.DataFrame({"decision_date": [date(2026, 12, 15)], "reason": ["entry"]}),
+        pd.DataFrame({"decision_date": [pd.Timestamp("2026-12-15")], "reason": ["entry"]}),
+        pd.DataFrame({"decision_date": ["2026-12-15T15:30:00+09:00"], "reason": ["entry"]}),
+        pd.DataFrame({"decision_date": ["2026-12-14T15:00:00Z"], "reason": ["entry"]}),
+        pd.DataFrame({"decision_date": [pd.Timestamp("2026-12-14 15:00:00", tz="UTC")], "reason": ["entry"]}),
+    ]
+    for frame in samples:
+        snapshot = frame.copy()
+        assert _entry_already_recorded(frame, "2026-12-15") is True
+        assert _entry_already_recorded(frame, "2026-12-16") is False
+        pd.testing.assert_frame_equal(frame, snapshot)
+
+    before_kst_midnight = pd.DataFrame({"decision_date": ["2026-12-14T14:59:59Z"], "reason": ["entry"]})
+    assert _entry_already_recorded(before_kst_midnight, "2026-12-15") is False
+
+    non_entry = pd.DataFrame({"decision_date": [pd.Timestamp("2026-12-15")], "reason": ["open_exit"]})
+    assert _entry_already_recorded(non_entry, "2026-12-15") is False
+
+
 def test_fill_row_key_order_entry_and_exit() -> None:
     import pandas as pd
 

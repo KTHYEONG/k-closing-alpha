@@ -6426,14 +6426,14 @@ def _market_context_manifest(entry_statuses):
             venue="KRX",
             session="regular",
             scheduled_at=None,
-            status=status,
+            status=item[0] if isinstance(item, tuple) else item,
             rows=0,
             first_event_time=None,
             last_event_time=None,
-            reason="test",
+            reason=item[1] if isinstance(item, tuple) else "test",
             raw_refs=(),
         )
-        for status in entry_statuses
+        for item in entry_statuses
     )
     return CaptureManifest(
         schema_version=1,
@@ -6461,6 +6461,52 @@ def test_market_context_failed_is_issue() -> None:
     manifest = _market_context_manifest([CaptureStatus.COMPLETE, CaptureStatus.FAILED])
 
     assert daily_audit._audit_market_context([manifest]) == ["collection:market_context:1:failed"]
+
+
+def test_market_context_partial_deadline_is_issue() -> None:
+    """PARTIAL market-context entries with reason='deadline' surface as partial_deadline."""
+    from src.data.capture_contracts import CaptureStatus
+    from src.tools import daily_audit
+
+    manifest = _market_context_manifest(
+        [
+            CaptureStatus.COMPLETE,
+            (CaptureStatus.PARTIAL, "deadline"),
+            (CaptureStatus.PARTIAL, "deadline"),
+        ]
+    )
+
+    issues = daily_audit._audit_market_context([manifest])
+    assert issues == ["collection:market_context:2:partial_deadline"]
+    assert daily_audit._critical_collection_issues(issues) == ["collection:market_context:2:partial_deadline"]
+
+
+def test_market_context_failed_and_partial_deadline_both_reported() -> None:
+    """FAILED and deadline PARTIAL entries are both reported in deterministic order."""
+    from src.data.capture_contracts import CaptureStatus
+    from src.tools import daily_audit
+
+    manifest = _market_context_manifest(
+        [
+            CaptureStatus.FAILED,
+            (CaptureStatus.PARTIAL, "deadline"),
+        ]
+    )
+
+    assert daily_audit._audit_market_context([manifest]) == [
+        "collection:market_context:1:failed",
+        "collection:market_context:1:partial_deadline",
+    ]
+
+
+def test_market_context_complete_returns_empty() -> None:
+    """All-COMPLETE market-context entries emit no issues."""
+    from src.data.capture_contracts import CaptureStatus
+    from src.tools import daily_audit
+
+    manifest = _market_context_manifest([CaptureStatus.COMPLETE, CaptureStatus.COMPLETE])
+
+    assert daily_audit._audit_market_context([manifest]) == []
 
 
 @pytest.mark.parametrize(("predict_outcome", "decided"), [("DEGRADED", True), ("NO_DECISION", False), ("SKIPPED", False)])
@@ -6553,3 +6599,131 @@ def test_aftermarket_gap_without_supplement_unchanged() -> None:
     partial = CaptureStatus.PARTIAL
     manifest = _aftermarket_manifest_with_entries([("000001", partial), ("000002", partial), ("000003", partial)])
     assert daily_audit._audit_aftermarket_book([manifest]) == ["collection:aftermarket_book:3:incomplete"]
+
+
+def test_audit_sector_minute_ok_with_partition() -> None:
+    """OK outcome with existing previous research partition returns no issues."""
+    from src.daily.sector_minute import SECTOR_MINUTE_DATASET
+    from src.data.research_store import research_partition_path
+    from src.tools import daily_audit
+
+    path = research_partition_path(SECTOR_MINUTE_DATASET, "2026-09-17")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(b"parquet")
+
+    assert (
+        daily_audit.audit_sector_minute(
+            "2026-09-18",
+            previous_trading_date="2026-09-17",
+            outcomes={"sector_minute": "OK"},
+        )
+        == ()
+    )
+
+
+def test_audit_sector_minute_degraded_and_missing_partition() -> None:
+    """DEGRADED outcome and missing previous partition are both surfaced."""
+    from src.tools import daily_audit
+
+    assert daily_audit.audit_sector_minute(
+        "2026-09-18",
+        previous_trading_date="2026-09-17",
+        outcomes={"sector_minute": "DEGRADED"},
+    ) == (
+        "collection:sector_minute:1:degraded",
+        "collection:sector_minute:0:missing_partition",
+    )
+
+
+def test_audit_sector_minute_evicted_partition_is_not_missing(monkeypatch) -> None:
+    """Missing partition that is evicted returns no missing_partition issue."""
+    from src.daily.sector_minute import SECTOR_MINUTE_DATASET
+    from src.data.research_store import research_partition_path
+    from src.tools import daily_audit
+
+    expected = research_partition_path(SECTOR_MINUTE_DATASET, "2026-09-17")
+    monkeypatch.setattr(daily_audit, "is_evicted", lambda p: p == expected)
+
+    assert (
+        daily_audit.audit_sector_minute(
+            "2026-09-18",
+            previous_trading_date="2026-09-17",
+            outcomes={"sector_minute": "OK"},
+        )
+        == ()
+    )
+
+
+def test_audit_sector_minute_uses_d2_target_date(monkeypatch) -> None:
+    """Default target date resolves to D-2 (skipping D-1) because sector_minute runs before price_ingest."""
+    from src.daily.sector_minute import SECTOR_MINUTE_DATASET
+    from src.data.research_store import research_partition_path
+    from src.tools import daily_audit
+
+    prev_map = {"2026-09-18": "2026-09-17", "2026-09-17": "2026-09-16"}
+    monkeypatch.setattr(daily_audit, "resolve_previous_archive_date", lambda d: prev_map.get(d))
+
+    # D-2 missing -> missing_partition; D-1 presence does not satisfy D-2
+    d1_path = research_partition_path(SECTOR_MINUTE_DATASET, "2026-09-17")
+    d1_path.parent.mkdir(parents=True, exist_ok=True)
+    d1_path.write_bytes(b"parquet")
+    assert daily_audit.audit_sector_minute("2026-09-18", outcomes={"sector_minute": "OK"}) == (
+        "collection:sector_minute:0:missing_partition",
+    )
+
+    # D-2 present -> OK
+    d2_path = research_partition_path(SECTOR_MINUTE_DATASET, "2026-09-16")
+    d2_path.parent.mkdir(parents=True, exist_ok=True)
+    d2_path.write_bytes(b"parquet")
+    assert daily_audit.audit_sector_minute("2026-09-18", outcomes={"sector_minute": "OK"}) == ()
+
+    # Empty archive history -> no false alarm
+    monkeypatch.setattr(daily_audit, "resolve_previous_archive_date", lambda _d: None)
+    assert daily_audit.audit_sector_minute("2026-09-18", outcomes={}) == ()
+
+
+def test_run_daily_audit_surfaces_sector_minute_issue_and_error(monkeypatch, tmp_path) -> None:
+    """run_daily_audit surfaces both sector_minute issues and audit errors into the warning digest."""
+    from src.data.capture_store import CaptureStore, resolve_capture_root
+    from src.tools import daily_audit
+
+    profile = _collection_profile(tmp_path)
+    monkeypatch.setattr(daily_audit, "CollectionSettings", lambda *a, **k: profile)
+    monkeypatch.setattr(daily_audit, "audit_daily_completeness", lambda d: dict.fromkeys(daily_audit.AUDIT_STEPS, True))
+    monkeypatch.setattr(daily_audit, "audit_collection_manifests", lambda *a, **k: ())
+    monkeypatch.setattr(daily_audit, "audit_intraday_partitions", lambda *a, **k: ())
+    monkeypatch.setattr(daily_audit, "audit_tape_sweep", lambda *a, **k: ())
+    _publish_cohort_decision(CaptureStore(resolve_capture_root(profile)), "2026-09-14", ["005930"])
+
+    sent: list[tuple[str, str]] = []
+
+    def _dispatch(subject: str, body: str) -> dict[str, bool]:
+        sent.append((subject, body))
+        return {"webhook": False, "email": True}
+
+    monkeypatch.setattr(daily_audit, "audit_sector_minute", lambda _d: ("collection:sector_minute:1:degraded",))
+    subject_degraded = daily_audit.run_daily_audit(
+        "2026-09-14",
+        trading_day_fn=lambda _d: True,
+        failed_units_fn=list,
+        stale_tokens_fn=lambda _d: [],
+        dispatch_fn=_dispatch,
+        backup_issues_fn=lambda _at: [],
+    )
+    assert subject_degraded is not None and "경고" in subject_degraded and "🟢" not in subject_degraded
+    assert "collection:sector_minute:1:degraded" in subject_degraded
+    assert len(sent) == 1 and "collection:sector_minute:1:degraded" in sent[0][1]
+
+    sent.clear()
+    monkeypatch.setattr(daily_audit, "audit_sector_minute", lambda _d: (_ for _ in ()).throw(OSError("db locked")))
+    subject_err = daily_audit.run_daily_audit(
+        "2026-09-14",
+        trading_day_fn=lambda _d: True,
+        failed_units_fn=list,
+        stale_tokens_fn=lambda _d: [],
+        dispatch_fn=_dispatch,
+        backup_issues_fn=lambda _at: [],
+    )
+    assert subject_err is not None and "경고" in subject_err and "🟢" not in subject_err
+    assert "collection:sector_minute:1:audit_error" in subject_err
+    assert len(sent) == 1 and "collection:sector_minute:1:audit_error" in sent[0][1]

@@ -366,6 +366,31 @@ def build_round_trips(fills: pd.DataFrame) -> pd.DataFrame:
     return pd.DataFrame(rows, columns=list(ROUND_TRIP_COLUMNS))
 
 
+def _assert_nav_conservation(
+    *,
+    seed_capital: int,
+    cash: int,
+    open_cost_basis: int,
+    open_buy_fees: int,
+    realized_net_pnl: int,
+    nav: int,
+    open_market_value: int,
+    nav_mtm: int,
+) -> None:
+    if nav != cash + open_cost_basis:
+        raise ValueError(
+            f"NAV conservation violated: nav ({nav}) != cash ({cash}) + open_cost_basis ({open_cost_basis})"
+        )
+    expected_nav = seed_capital + realized_net_pnl - open_buy_fees
+    if nav != expected_nav:
+        raise ValueError(
+            f"NAV conservation violated: nav ({nav}) != seed_capital ({seed_capital}) + realized_net_pnl ({realized_net_pnl}) - open_buy_fees ({open_buy_fees}) == {expected_nav}"
+        )
+    if nav_mtm != cash + open_market_value:
+        raise ValueError(
+            f"NAV MTM conservation violated: nav_mtm ({nav_mtm}) != cash ({cash}) + open_market_value ({open_market_value})"
+        )
+
 def build_nav_snapshot(
     fills: pd.DataFrame,
     seed_capital: int,
@@ -452,6 +477,17 @@ def build_nav_snapshot(
     cash = int(seed_capital) - buy_outflow + exit_inflow
     cumulative_cost = total_buy_fees + sell_costs
     nav = cash + open_cost_basis
+    nav_mtm = cash + open_market_value
+    _assert_nav_conservation(
+        seed_capital=int(seed_capital),
+        cash=int(cash),
+        open_cost_basis=int(open_cost_basis),
+        open_buy_fees=int(open_buy_fees),
+        realized_net_pnl=int(realized_net_pnl),
+        nav=int(nav),
+        open_market_value=int(open_market_value),
+        nav_mtm=int(nav_mtm),
+    )
     return pd.DataFrame(
         [
             {
@@ -466,7 +502,7 @@ def build_nav_snapshot(
                 "n_open_positions": int(n_open),
                 "n_closed_trades": len(trips),
                 "open_market_value": int(open_market_value),
-                "nav_mtm": int(cash + open_market_value),
+                "nav_mtm": int(nav_mtm),
                 "n_open_unmarked": int(n_unmarked),
                 "recorded_at": pd.Timestamp.now(tz="Asia/Seoul"),
             }
@@ -496,8 +532,8 @@ def refresh_trade_ledgers(
     trips = build_round_trips(fills)
     if trips.empty:
         trips = pd.DataFrame(columns=list(ROUND_TRIP_COLUMNS))
-    ledger.rewrite_derived(trips, "trades")
     nav_df = build_nav_snapshot(fills, seed_capital, as_of_date, marks)
+    ledger.rewrite_derived(trips, "trades")
     ledger.record(nav_df.to_dict("records"), kind="nav")
     nav_row = nav_df.iloc[0]
     logger.info(
