@@ -65,6 +65,9 @@ _LS_ROWS_KEY: Final = "t8407OutBlock1"
 _MASTER_ROWS_KEY: Final = "t8436OutBlock"
 _LS_MARKETS: Final[Mapping[str, str]] = {"1": "KOSPI", "2": "KOSDAQ"}
 _LS_ETF_GUBUN_STOCK: Final = "0"
+# t8436 bu12gubun groups that KRX daily stock rows (stk/ksq_bydd_trd) carry; an empty or unknown group
+# (e.g. listed public funds) is not a KRX stock-daily issue and never enters the panel from the master.
+_LS_STOCK_DAILY_GROUPS: Final[frozenset[str]] = frozenset({"01", "03", "04", "06", "10", "12", "14"})
 _VENDOR_FAILURES: Final = (RuntimeError, ValueError, aiohttp.ClientError, TimeoutError)
 
 
@@ -648,11 +651,13 @@ def _text(value: Any) -> str:
 
 
 def _master_stocks(master: Sequence[Mapping[str, Any]]) -> dict[str, Mapping[str, Any]]:
-    """Keep the t8436 rows of KOSPI/KOSDAQ common stocks and ETF-free issues, keyed by symbol."""
+    """Keep KOSPI/KOSDAQ non-ETF t8436 rows whose security group is a KRX stock-daily group, keyed by symbol."""
     return {
         _text(row.get("shcode")): row
         for row in master
-        if _text(row.get("gubun")) in _LS_MARKETS and _text(row.get("etfgubun")) == _LS_ETF_GUBUN_STOCK
+        if _text(row.get("gubun")) in _LS_MARKETS
+        and _text(row.get("etfgubun")) == _LS_ETF_GUBUN_STOCK
+        and _text(row.get("bu12gubun")) in _LS_STOCK_DAILY_GROUPS
     }
 
 

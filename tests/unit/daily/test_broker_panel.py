@@ -477,11 +477,11 @@ def test_base_agree_from_two_sources() -> None:
 def test_universe_adds_new_listing_and_skips_etf_and_other_gubun() -> None:
     history = pd.DataFrame({"symbol": ["A", "B"], "market": ["KOSPI", "KOSDAQ"], "close": [5000.0, 3000.0]})
     master = [
-        {"shcode": "A", "gubun": "1", "etfgubun": "0"},
-        {"shcode": "B", "gubun": "2", "etfgubun": "0"},
-        {"shcode": "N", "gubun": "1", "etfgubun": "0"},
-        {"shcode": "E", "gubun": "1", "etfgubun": "1"},
-        {"shcode": "X", "gubun": "3", "etfgubun": "0"},
+        {"shcode": "A", "gubun": "1", "etfgubun": "0", "bu12gubun": "01"},
+        {"shcode": "B", "gubun": "2", "etfgubun": "0", "bu12gubun": "01"},
+        {"shcode": "N", "gubun": "1", "etfgubun": "0", "bu12gubun": "01"},
+        {"shcode": "E", "gubun": "1", "etfgubun": "1", "bu12gubun": "01"},
+        {"shcode": "X", "gubun": "3", "etfgubun": "0", "bu12gubun": "01"},
     ]
     universe = mod._build_universe(history, master).set_index("symbol")
     assert list(universe.index) == ["A", "B", "N"]
@@ -491,9 +491,38 @@ def test_universe_adds_new_listing_and_skips_etf_and_other_gubun() -> None:
 
 def test_universe_market_follows_master() -> None:
     history = pd.DataFrame({"symbol": ["A"], "market": ["KOSDAQ"], "close": [5000.0]})
-    universe = mod._build_universe(history, [{"shcode": "A", "gubun": "1", "etfgubun": "0"}])
+    universe = mod._build_universe(history, [{"shcode": "A", "gubun": "1", "etfgubun": "0", "bu12gubun": "01"}])
     assert universe.loc[0, "market"] == "KOSPI"
     assert universe.loc[0, "close"] == 5000.0
+
+
+def test_universe_skips_master_rows_outside_krx_stock_groups() -> None:
+    history = pd.DataFrame({"symbol": ["A"], "market": ["KOSPI"], "close": [5000.0]})
+    master = [
+        {"shcode": "A", "gubun": "1", "etfgubun": "0", "bu12gubun": "01"},
+        {"shcode": "F", "gubun": "1", "etfgubun": "0", "bu12gubun": ""},
+        {"shcode": "G", "gubun": "2", "etfgubun": "0", "bu12gubun": "99"},
+        {"shcode": "R", "gubun": "2", "etfgubun": "0", "bu12gubun": "06"},
+        {"shcode": "D", "gubun": "1", "etfgubun": "0", "bu12gubun": "03"},
+    ]
+    universe = mod._build_universe(history, master)
+    assert list(universe["symbol"]) == ["A", "D", "R"]
+
+
+def test_history_symbol_with_empty_group_master_row_stays_in_universe() -> None:
+    history = pd.DataFrame({"symbol": ["F"], "market": ["KOSPI"], "close": [5000.0]})
+    master = [{"shcode": "F", "gubun": "1", "etfgubun": "0", "bu12gubun": ""}]
+    universe = mod._build_universe(history, master)
+    assert list(universe["symbol"]) == ["F"]
+    assert universe.loc[0, "close"] == 5000.0
+
+
+def test_master_stocks_excludes_empty_group_for_ls_base() -> None:
+    master = [
+        {"shcode": "A", "gubun": "1", "etfgubun": "0", "bu12gubun": "01", "recprice": "1000"},
+        {"shcode": "F", "gubun": "1", "etfgubun": "0", "bu12gubun": "", "recprice": "2000"},
+    ]
+    assert list(mod._master_stocks(master)) == ["A"]
 
 
 def test_empty_master_returns_history_unchanged() -> None:
