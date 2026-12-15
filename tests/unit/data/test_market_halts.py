@@ -49,12 +49,22 @@ def _family_bars(vendor: str, n_symbols: int, silent_starts: frozenset[int]) -> 
 
 def test_registry_seed_loads_exactly_the_reviewed_days(tmp_path) -> None:
     halts = load_halt_registry()
-    assert [h.date for h in halts] == ["2024-08-05", "2026-10-15"]
+    assert [h.date for h in halts] == ["2024-08-05", "2026-03-04", "2026-07-29", "2026-10-15"]
     assert {h.evidence for h in halts} == {"exchange_record", "cross_family"}
     assert halt_minutes_for_day("2024-08-05", root=tmp_path) == frozenset(
         {141500, 141600, 141700, 141800, 141900, 142000, 142100, 142200, 142300, 142400, 142500}
     )
-    assert halt_minutes_for_day("2026-03-04", root=tmp_path) == frozenset()
+    expected_0304 = frozenset(
+        m for m in _minute_starts() if 112000 <= m <= 114500
+    )
+    assert len(expected_0304) == 26
+    assert halt_minutes_for_day("2026-03-04", root=tmp_path) == expected_0304
+    expected_0729 = frozenset(
+        m for m in _minute_starts() if 123300 <= m <= 124800
+    )
+    assert len(expected_0729) == 16
+    assert halt_minutes_for_day("2026-07-29", root=tmp_path) == expected_0729
+    assert halt_minutes_for_day("2026-03-05", root=tmp_path) == frozenset()
 
 
 def test_halt_minutes_step_by_clock_minute_across_the_hour(tmp_path) -> None:

@@ -9,6 +9,20 @@ evidence = "exchange_record"
 source = "KOSDAQ CB 13:56 and KOSPI CB 14:14 KST (20 min + 10 min call auction), press records of 2024-08-05; equals the stored-bar silent window"
 
 [[halt]]
+date = "2026-03-04"
+first_minute = 112000
+last_minute = 114500
+evidence = "cross_family"
+source = "stored regular partition silent in one family; LS t8412 regular 1-min bars (re-fetched 2026-12-15, 40 top-value names) have zero volume for all 40 names over the same 26 minutes"
+
+[[halt]]
+date = "2026-07-29"
+first_minute = 123300
+last_minute = 124800
+evidence = "cross_family"
+source = "stored KIS regular rows silent; LS t8412 regular 1-min bars (re-fetched 2026-12-15, 40 top-value names) have zero volume for all 40 names over the same 16 minutes"
+
+[[halt]]
 date = "2026-10-15"
 first_minute = 123900
 last_minute = 125200
