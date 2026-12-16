@@ -12,7 +12,7 @@ from typing import TYPE_CHECKING, Any
 
 import pandas as pd
 
-from src.api.kis.client import KisApiClient, kis_data_client_kwargs
+from src.api.kis.client import KIS_TPS_RETRY_BATCH, KisApiClient, kis_data_client_kwargs
 from src.api.toss.client import TossApiClient
 
 if TYPE_CHECKING:
@@ -229,7 +229,7 @@ async def run_kis_flow_backfill(
     semaphore = asyncio.Semaphore(max(1, config.concurrency))
     toss = TossApiClient() if config.use_toss_program else None
 
-    client = KisApiClient(**kis_data_client_kwargs())
+    client = KisApiClient(**kis_data_client_kwargs(), tps_retry=KIS_TPS_RETRY_BATCH)
     async with client.create_session() as session:
         await client.ensure_token(session)
         tasks = [

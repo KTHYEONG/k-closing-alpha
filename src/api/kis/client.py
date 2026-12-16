@@ -10,8 +10,10 @@ import json
 import logging
 import math
 import os
+import random
 from collections.abc import AsyncIterator, Callable, Iterator, Mapping
 from contextvars import ContextVar
+from dataclasses import dataclass
 from datetime import datetime, time, timedelta
 from pathlib import Path
 from time import monotonic
@@ -40,6 +42,28 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 KIS_REST_TPS_PER_APP_KEY: float = 18.0  # Vendor-documented per-account live limit (KIS).
+_NETWORK_MAX_ATTEMPTS: int = 5
+
+
+@dataclass(frozen=True)
+class KisTpsRetryPolicy:
+    """Waits (seconds) after each TPS/429 rejection; len(waits) == retries before giving up."""
+
+    waits: tuple[float, ...]
+    jitter_ratio: float = 0.0
+
+    def __post_init__(self) -> None:
+        if not self.waits:
+            raise ValueError("waits must not be empty")
+        if any(not math.isfinite(w) or w < 0 for w in self.waits):
+            raise ValueError(f"waits must be finite and non-negative, got {self.waits}")
+        if not (0.0 <= self.jitter_ratio <= 1.0):
+            raise ValueError(f"jitter_ratio must be in [0, 1], got {self.jitter_ratio}")
+
+
+KIS_TPS_RETRY_LATENCY = KisTpsRetryPolicy(waits=(0.5, 1.0, 1.5, 2.0, 2.5))
+# Covers a ~30 s vendor throttle window (EGW00201 seen 12-10/12-16).
+KIS_TPS_RETRY_BATCH = KisTpsRetryPolicy(waits=(0.5, 1.0, 2.0, 4.0, 8.0, 8.0, 8.0), jitter_ratio=0.25)
 KIS_DECISION_WINDOW_START = time(15, 15)
 KIS_DECISION_WINDOW_END = time(15, 35)
 _KST = ZoneInfo("Asia/Seoul")
@@ -82,7 +106,9 @@ class KisApiClient:
         base_url: str | None = None,
         token_file: str | os.PathLike[str] | None = None,
         rest_tps: float | None = None,
+        tps_retry: KisTpsRetryPolicy = KIS_TPS_RETRY_LATENCY,
     ) -> None:
+        self.tps_retry = tps_retry
         self.app_key = app_key or settings.KIS_API_CONFIG.get("app_key")
         self.app_secret = app_secret or settings.KIS_API_CONFIG.get("app_secret")
         self.account_id = account_id or settings.KIS_API_CONFIG.get("account_id")
@@ -444,6 +470,26 @@ class KisApiClient:
             "custtype": "P",
         }
 
+    def _tps_wait(self, attempt: int) -> float:
+        wait = self.tps_retry.waits[attempt]
+        if self.tps_retry.jitter_ratio > 0:
+            # Backoff jitter only; not a security-sensitive random value.
+            wait *= 1 + random.uniform(0, self.tps_retry.jitter_ratio)  # noqa: S311
+        return wait
+
+    async def _sleep_tps_retry(self, attempt: int, tr_label: str, key_id: str, kind: str) -> None:
+        wait = self._tps_wait(attempt)
+        logger.info(
+            "[EXEC] stage=kis_request status=TPS_RETRY tr_id=%s key_id=%s kind=%s attempt=%d/%d wait_s=%.1f",
+            tr_label,
+            key_id,
+            kind,
+            attempt + 1,
+            len(self.tps_retry.waits),
+            wait,
+        )
+        await asyncio.sleep(wait)
+
     async def _handle_request(self, session_method: Callable[..., Any], url: str, **kwargs: Any) -> dict[str, Any]:
         """재시도 로직을 포함한 공통 요청 처리 (네트워크 및 토큰 재발급 에러 처리 강화)"""
         import aiohttp
@@ -458,7 +504,7 @@ class KisApiClient:
         if not self.token and session is not None:
             # A fresh client holds no token; sending "Bearer None" earns a vendor EGW00121 and masks real rotations.
             await self.ensure_token(session)
-        for attempt in range(5):
+        for attempt in range(len(self.tps_retry.waits)):
             await self.rate_limiter.acquire()
             try:
                 # 최신 토큰으로 headers의 authorization 동기화
@@ -477,7 +523,7 @@ class KisApiClient:
                         received = _now_kst()
                         self._emit_page(evidence if isinstance(evidence, dict) else None, {"tr_id": tr_id, "error_type": "rate_limited", "http_status": "429"}, started, received, attempt)
                         http_429 += 1
-                        await asyncio.sleep(0.5 * (attempt + 1))
+                        await self._sleep_tps_retry(attempt, tr_label, key_id, "http_429")
                         continue
 
                     try:
@@ -511,7 +557,7 @@ class KisApiClient:
                     if data.get("rt_cd") != "0" and "초당 거래건수" in msg1:
                         tps_limit += 1
                         last_msg_cd = str(msg_cd)
-                        await asyncio.sleep(0.5 * (attempt + 1))
+                        await self._sleep_tps_retry(attempt, tr_label, key_id, "tps_limit")
                         continue
                     return cast(dict[str, Any], data)
             # aiohttp 세션 total 타임아웃은 ClientError가 아닌 TimeoutError로 올라와, 잡지 않으면 단일 지연 요청이 배치 전체를 중단시킨다
@@ -519,31 +565,34 @@ class KisApiClient:
                 received = _now_kst()
                 self._emit_page(None, {"tr_id": tr_id, "error_type": type(e).__name__}, started, received, attempt)
                 # 네트워크 연결 에러 시 지수 백오프로 재시도
-                if attempt < 4:  # 마지막 시도가 아니면
+                if attempt < _NETWORK_MAX_ATTEMPTS - 1:  # 마지막 시도가 아니면
                     wait_time = 0.5 * (2 ** attempt)  # 0.5초, 1초, 2초, 4초
                     logger.warning(
-                        "[EXEC] stage=kis_request status=NETWORK_RETRY tr_id=%s key_id=%s error=%s wait_s=%.1f attempt=%d/5",
+                        "[EXEC] stage=kis_request status=NETWORK_RETRY tr_id=%s key_id=%s error=%s wait_s=%.1f attempt=%d/%d",
                         tr_label,
                         key_id,
                         type(e).__name__,
                         wait_time,
                         attempt + 1,
+                        _NETWORK_MAX_ATTEMPTS,
                     )
                     await asyncio.sleep(wait_time)
                     continue
                 else:
                     # 마지막 시도에서도 실패하면 에러 반환
                     logger.warning(
-                        "[EXEC] stage=kis_request status=NETWORK_FAILED tr_id=%s key_id=%s error=%s attempts=5",
+                        "[EXEC] stage=kis_request status=NETWORK_FAILED tr_id=%s key_id=%s error=%s attempts=%d",
                         tr_label,
                         key_id,
                         type(e).__name__,
+                        _NETWORK_MAX_ATTEMPTS,
                     )
                     return {"rt_cd": "9", "msg1": f"네트워크 연결 실패: {str(e)[:100]}"}
         logger.warning(
-            "[EXEC] stage=kis_request status=RETRY_EXHAUSTED tr_id=%s key_id=%s attempts=5 http_429=%d tps_limit=%d auth_rejected=%d last_msg_cd=%s",
+            "[EXEC] stage=kis_request status=RETRY_EXHAUSTED tr_id=%s key_id=%s attempts=%d http_429=%d tps_limit=%d auth_rejected=%d last_msg_cd=%s",
             tr_label,
             key_id,
+            len(self.tps_retry.waits),
             http_429,
             tps_limit,
             auth_rejected,

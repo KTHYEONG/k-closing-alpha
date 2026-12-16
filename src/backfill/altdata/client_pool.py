@@ -10,7 +10,7 @@ from typing import Any
 import aiohttp
 
 from src import settings
-from src.api.kis.client import KisApiClient, kis_data_client_kwargs
+from src.api.kis.client import KIS_TPS_RETRY_BATCH, KisApiClient, kis_data_client_kwargs
 from src.api.kis.key_pool import token_cache_path
 from src.backfill.altdata.config import AltDataFetchConfig
 
@@ -34,7 +34,7 @@ async def fan_out_symbol_calls(
     """
     if len(symbols) == 0:
         return []
-    clients = [KisApiClient(**kis_data_client_kwargs())]
+    clients = [KisApiClient(**kis_data_client_kwargs(), tps_retry=KIS_TPS_RETRY_BATCH)]
     for app_key, app_secret, hts_id in cfg.extra_client_kwargs:
         clients.append(
             KisApiClient(
@@ -43,6 +43,7 @@ async def fan_out_symbol_calls(
                 "",
                 hts_id,
                 token_file=str(token_cache_path(app_key, settings.KIS_TOKEN_CACHE_DIR)),
+                tps_retry=KIS_TPS_RETRY_BATCH,
             )
         )
     count = len(clients)

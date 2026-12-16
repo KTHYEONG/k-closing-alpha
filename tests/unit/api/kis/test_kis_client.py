@@ -5,6 +5,8 @@ from __future__ import annotations
 import asyncio
 import time
 
+import pytest
+
 from src.api.kis.client import KisApiClient, _now_kst
 
 
@@ -647,3 +649,210 @@ def test_adopt_cached_token_never_posts(tmp_path, monkeypatch) -> None:
     assert client.adopt_cached_token() is None
     assert client.token is None
 
+
+
+_TPS_REJECT = {"status": 200, "body": {"rt_cd": "1", "msg1": "초당 거래건수를 초과하였습니다", "msg_cd": "EGW00201"}}
+_HTTP_429 = {"status": 429, "body": {}}
+_OK = {"status": 200, "body": {"rt_cd": "0", "output": {"stck_prpr": "1000"}}}
+
+
+def _scripted_session(responses):
+    class _Resp:
+        def __init__(self, spec):
+            self.status = spec["status"]
+            self._body = spec["body"]
+
+        async def json(self):
+            return self._body
+
+    class _Ctx:
+        def __init__(self, spec):
+            self._spec = spec
+
+        async def __aenter__(self):
+            return _Resp(self._spec)
+
+        async def __aexit__(self, *_a):
+            return False
+
+    calls = {"n": 0}
+
+    def _session_get(_url, **_kw):
+        spec = responses[calls["n"]]
+        calls["n"] += 1
+        return _Ctx(spec)
+
+    return _session_get, calls
+
+
+def _patch_request_seams(monkeypatch):
+    import asyncio
+
+    from src.api.kis.client import KisApiClient
+
+    async def _no_acquire() -> None:
+        return None
+
+    sleeps: list[float] = []
+
+    async def _record_sleep(seconds: float) -> None:
+        sleeps.append(seconds)
+
+    monkeypatch.setattr(asyncio, "sleep", _record_sleep)
+    return KisApiClient, _no_acquire, sleeps
+
+
+def test_default_tps_policy_keeps_latency_behavior(monkeypatch) -> None:
+    import asyncio
+
+    KisApiClient, no_acquire, sleeps = _patch_request_seams(monkeypatch)
+    client = KisApiClient(app_key="k", app_secret="s")
+    client.token = "T"
+    monkeypatch.setattr(client.rate_limiter, "acquire", no_acquire)
+    session_get, calls = _scripted_session([_TPS_REJECT] * 5)
+
+    out = asyncio.run(client._handle_request(session_get, "http://x", headers={"authorization": "Bearer T"}))
+
+    assert out["rt_cd"] == "9"
+    assert calls["n"] == 5
+    assert sleeps == [0.5, 1.0, 1.5, 2.0, 2.5]
+
+
+def test_batch_policy_rides_out_six_rejections(monkeypatch) -> None:
+    import asyncio
+    import random
+
+    from src.api.kis.client import KIS_TPS_RETRY_BATCH, KisApiClient
+
+    KisApiClient, no_acquire, sleeps = _patch_request_seams(monkeypatch)
+    monkeypatch.setattr(random, "uniform", lambda _a, _b: 0.0)
+    client = KisApiClient(app_key="k", app_secret="s", tps_retry=KIS_TPS_RETRY_BATCH)
+    client.token = "T"
+    monkeypatch.setattr(client.rate_limiter, "acquire", no_acquire)
+    session_get, calls = _scripted_session([_TPS_REJECT] * 6 + [_OK])
+
+    out = asyncio.run(client._handle_request(session_get, "http://x", headers={"authorization": "Bearer T"}))
+
+    assert out["rt_cd"] == "0"
+    assert calls["n"] == 7
+    assert sleeps == [0.5, 1.0, 2.0, 4.0, 8.0, 8.0]
+
+
+def test_batch_policy_exhaustion_logs_seven_attempts(monkeypatch, caplog) -> None:
+    import asyncio
+    import logging
+    import random
+
+    from src.api.kis.client import KIS_TPS_RETRY_BATCH, KisApiClient
+
+    KisApiClient, no_acquire, _sleeps = _patch_request_seams(monkeypatch)
+    monkeypatch.setattr(random, "uniform", lambda _a, _b: 0.0)
+    client = KisApiClient(app_key="k", app_secret="s", tps_retry=KIS_TPS_RETRY_BATCH)
+    client.token = "T"
+    monkeypatch.setattr(client.rate_limiter, "acquire", no_acquire)
+    session_get, calls = _scripted_session([_TPS_REJECT] * 7)
+
+    with caplog.at_level(logging.INFO, logger="src.api.kis.client"):
+        out = asyncio.run(client._handle_request(session_get, "http://x", headers={"authorization": "Bearer T"}))
+
+    assert out["rt_cd"] == "9"
+    assert calls["n"] == 7
+    assert any("status=RETRY_EXHAUSTED" in r.getMessage() and "attempts=7" in r.getMessage() for r in caplog.records)
+
+
+def test_batch_jitter_scales_each_wait_by_upper_bound(monkeypatch) -> None:
+    import asyncio
+    import random
+
+    from src.api.kis.client import KIS_TPS_RETRY_BATCH, KisApiClient
+
+    KisApiClient, no_acquire, sleeps = _patch_request_seams(monkeypatch)
+    drawn: list[tuple[float, float]] = []
+
+    def _upper_bound(a: float, b: float) -> float:
+        drawn.append((a, b))
+        return b
+
+    monkeypatch.setattr(random, "uniform", _upper_bound)
+    client = KisApiClient(app_key="k", app_secret="s", tps_retry=KIS_TPS_RETRY_BATCH)
+    client.token = "T"
+    monkeypatch.setattr(client.rate_limiter, "acquire", no_acquire)
+    session_get, _calls = _scripted_session([_TPS_REJECT] * 2 + [_OK])
+
+    asyncio.run(client._handle_request(session_get, "http://x", headers={"authorization": "Bearer T"}))
+
+    assert drawn == [(0, 0.25), (0, 0.25)]
+    assert sleeps == [pytest.approx(0.5 * 1.25), pytest.approx(1.0 * 1.25)]
+
+
+def test_each_tps_retry_logs_one_record_with_kind(monkeypatch, caplog) -> None:
+    import asyncio
+    import logging
+
+    KisApiClient, no_acquire, _sleeps = _patch_request_seams(monkeypatch)
+    client = KisApiClient(app_key="k", app_secret="s")
+    client.token = "T"
+    monkeypatch.setattr(client.rate_limiter, "acquire", no_acquire)
+    session_get, _calls = _scripted_session([_HTTP_429, _TPS_REJECT, _OK])
+
+    with caplog.at_level(logging.INFO, logger="src.api.kis.client"):
+        out = asyncio.run(client._handle_request(session_get, "http://x", headers={"authorization": "Bearer T"}))
+
+    assert out["rt_cd"] == "0"
+    retry_msgs = [r.getMessage() for r in caplog.records if "status=TPS_RETRY" in r.getMessage()]
+    assert len(retry_msgs) == 2
+    assert "kind=http_429" in retry_msgs[0]
+    assert "kind=tps_limit" in retry_msgs[1]
+
+
+def test_batch_network_failures_stop_at_five_attempts(monkeypatch) -> None:
+    import asyncio
+
+    from src.api.kis.client import KIS_TPS_RETRY_BATCH, KisApiClient
+
+    KisApiClient, no_acquire, _sleeps = _patch_request_seams(monkeypatch)
+    client = KisApiClient(app_key="k", app_secret="s", tps_retry=KIS_TPS_RETRY_BATCH)
+    client.token = "T"
+    monkeypatch.setattr(client.rate_limiter, "acquire", no_acquire)
+    calls = {"n": 0}
+
+    def _timeout_get(_url, **_kw):
+        calls["n"] += 1
+        raise TimeoutError
+
+    out = asyncio.run(client._handle_request(_timeout_get, "http://x", headers={"authorization": "Bearer T"}))
+
+    assert out["rt_cd"] == "9"
+    assert out["msg1"].startswith("네트워크 연결 실패")
+    assert calls["n"] == 5
+
+
+def test_tps_retry_policy_rejects_invalid_values() -> None:
+    from src.api.kis.client import KisTpsRetryPolicy
+
+    with pytest.raises(ValueError, match="must not be empty"):
+        KisTpsRetryPolicy(waits=())
+    with pytest.raises(ValueError, match="finite and non-negative"):
+        KisTpsRetryPolicy(waits=(0.5, -1.0))
+    with pytest.raises(ValueError, match="jitter_ratio must be in"):
+        KisTpsRetryPolicy(waits=(0.5,), jitter_ratio=1.5)
+
+
+def test_batch_callers_pass_batch_policy_and_decision_path_keeps_default() -> None:
+    import importlib
+    import inspect
+
+    batch_modules = [
+        "src.daily.archive_intraday",
+        "src.backfill.altdata.client_pool",
+        "src.backfill.intraday.backfill_minute_history",
+        "src.backfill.kis_flow_backfill",
+        "src.backfill.krx_panel_rebuild",
+        "src.tools.repair_intraday_capture",
+    ]
+    for name in batch_modules:
+        source = inspect.getsource(importlib.import_module(name))
+        assert "tps_retry=KIS_TPS_RETRY_BATCH" in source, name
+
+    decision = inspect.getsource(importlib.import_module("src.daily.finalize_close"))
+    assert "tps_retry" not in decision

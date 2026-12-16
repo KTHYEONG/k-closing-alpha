@@ -210,7 +210,9 @@ def test_run_panel_rebuild_fails_closed_on_missing_old_or_empty_krx(tmp_path, mo
     pd.DataFrame({"date": pd.to_datetime(["2026-09-08"]), "symbol": ["005930"], "close": [1.0]}).to_parquet(old_path, index=False)
     with pytest.raises(ValueError, match="no rows"):
         asyncio.run(mod.run_panel_rebuild(start=pd.Timestamp("2026-09-08"), end=pd.Timestamp("2026-09-09"), checkpoint_dir=tmp_path / "cp", out_path=tmp_path / "out.parquet", old_path=old_path, krx_cfg=object()))
-    assert built == [{"app_key": "DATA"}]
+    from src.api.kis.client import KIS_TPS_RETRY_BATCH
+
+    assert built == [{"app_key": "DATA", "tps_retry": KIS_TPS_RETRY_BATCH}]
     assert not (tmp_path / "out.parquet").exists()
 
 

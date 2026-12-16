@@ -433,9 +433,9 @@ async def run_panel_rebuild(
         raise FileNotFoundError(f"old panel not found: {old_p}")
     cfg = krx_cfg or AltDataFetchConfig(start=pd.Timestamp(start), end=pd.Timestamp(end) + pd.Timedelta(days=1), out_dir=Path("."), krx_api_key=settings.KRX_OPENAPI_KEY)
     if kis is None:
-        from src.api.kis.client import KisApiClient, kis_data_client_kwargs
+        from src.api.kis.client import KIS_TPS_RETRY_BATCH, KisApiClient, kis_data_client_kwargs
 
-        kis = KisApiClient(**kis_data_client_kwargs())
+        kis = KisApiClient(**kis_data_client_kwargs(), tps_retry=KIS_TPS_RETRY_BATCH)
     raw = fetch_krx_history(start, end, cfg, Path(checkpoint_dir), fetch_fn=fetch_krx_daily)
     if raw.empty:
         raise ValueError("KRX returned no rows for the requested range")

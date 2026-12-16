@@ -79,11 +79,11 @@ def _existing_symbols(snapshot_date: str, dataset: str) -> list[str]:
 
 
 def _open_clients() -> tuple[Any, Any, Any | None, Any | None]:
-    from src.api.kis.client import KisApiClient, kis_data_client_kwargs
+    from src.api.kis.client import KIS_TPS_RETRY_BATCH, KisApiClient, kis_data_client_kwargs
     from src.api.kiwoom.client import KiwoomApiClient
     from src.api.ls.client import LsApiClient
 
-    client = KisApiClient(**kis_data_client_kwargs())
+    client = KisApiClient(**kis_data_client_kwargs(), tps_retry=KIS_TPS_RETRY_BATCH)
     ls_client = LsApiClient() if settings.LS_APP_KEY else None
     kiwoom_client = KiwoomApiClient() if settings.KIWOOM_APP_KEY else None
     return client, client.create_session(), ls_client, kiwoom_client

@@ -15,7 +15,7 @@ import pandas as pd
 
 from src import settings
 from src.api.dbsec.client import DbsecApiClient
-from src.api.kis.client import KisApiClient, kis_data_client_kwargs
+from src.api.kis.client import KIS_TPS_RETRY_BATCH, KisApiClient, kis_data_client_kwargs
 from src.api.kiwoom.client import KiwoomApiClient
 from src.api.ls.client import LsApiClient
 from src.backfill.intraday.collector import (
@@ -961,7 +961,7 @@ def run_intraday_archive(snapshot_date: str | None = None, bar_interval_minutes:
     active_phases = {"regular", "aftermarket"} if phase == "all" else {phase}
 
     async def _run() -> tuple[int, int, int]:
-        client = KisApiClient(**kis_data_client_kwargs())
+        client = KisApiClient(**kis_data_client_kwargs(), tps_retry=KIS_TPS_RETRY_BATCH)
         ls_client = LsApiClient() if settings.LS_APP_KEY else None
         kiwoom_client = KiwoomApiClient() if settings.KIWOOM_APP_KEY else None
         dbsec_client = DbsecApiClient() if settings.DB_APP_KEY else None
