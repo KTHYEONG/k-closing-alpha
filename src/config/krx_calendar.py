@@ -71,7 +71,7 @@ class KrxCalendar:
 # 매년 12월 KRX 휴장일/개장시간 공지를 반영해 다음 해를 연장해야 하며, 연장하지 않으면 해당 일자는 UNKNOWN(매매 중단)으로 해석된다.
 KRX_CALENDAR = KrxCalendar(
     verified_from=date(2026, 9, 25),
-    verified_through=date(2026, 12, 31),
+    verified_through=date(2027, 10, 31),
     closed_weekdays=frozenset(
         {
             date(2026, 9, 25),
@@ -79,6 +79,20 @@ KRX_CALENDAR = KrxCalendar(
             date(2026, 10, 9),
             date(2026, 12, 25),
             date(2026, 12, 31),
+            date(2027, 1, 1),
+            date(2027, 2, 8),
+            date(2027, 2, 9),
+            date(2027, 3, 1),
+            date(2027, 5, 3),
+            date(2027, 5, 5),
+            date(2027, 5, 13),
+            date(2027, 7, 19),
+            date(2027, 8, 16),
+            date(2027, 9, 14),
+            date(2027, 9, 15),
+            date(2027, 9, 16),
+            date(2027, 10, 4),
+            date(2027, 10, 11),
         }
     ),
     shifted_sessions={
@@ -89,6 +103,18 @@ KRX_CALENDAR = KrxCalendar(
             close_confirmation_deadline=_at(date(2026, 11, 19), "163300"),
             provenance="csat_delayed_open",
         ),
+        date(2027, 1, 4): SessionClock(
+            trading_date=date(2027, 1, 4),
+            open_at=_at(date(2027, 1, 4), "100000"),
+            close_at=_at(date(2027, 1, 4), "153000"),
+            close_confirmation_deadline=_at(date(2027, 1, 4), "153300"),
+            provenance="new_year_opening_ceremony_delayed_open",
+        ),
     },
-    provenance="KRX 2026 market-closure and CSAT-day delayed-open notices, owner-verified 2026-09-24",
+    provenance=(
+        "KRX 2026 market-closure and CSAT-day delayed-open notices, owner-verified 2026-09-24; "
+        "2027 closures per the 2027 official holiday almanac and KRX closure rules, and the 2027-01-04 "
+        "10:00 open per the KRX year-end notice, press-verified 2026-12-18. 2027 stops at 10-31 "
+        "until the 2027 CSAT date (delayed open) is announced"
+    ),
 )

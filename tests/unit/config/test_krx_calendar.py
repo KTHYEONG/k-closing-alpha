@@ -11,7 +11,7 @@ from src.config.krx_calendar import KRX_CALENDAR, KrxCalendar
 
 def test_shipped_calendar_is_internally_consistent() -> None:
     assert KRX_CALENDAR.verified_from == date(2026, 9, 25)
-    assert KRX_CALENDAR.verified_through == date(2026, 12, 31)
+    assert KRX_CALENDAR.verified_through == date(2027, 10, 31)
     for required in (date(2026, 10, 5), date(2026, 10, 9), date(2026, 12, 25), date(2026, 12, 31)):
         assert required in KRX_CALENDAR.closed_weekdays
     for closed_day in KRX_CALENDAR.closed_weekdays:
@@ -22,6 +22,18 @@ def test_shipped_calendar_is_internally_consistent() -> None:
         assert KRX_CALENDAR.verified_from <= key <= KRX_CALENDAR.verified_through
         assert clock.trading_date == key
     assert KRX_CALENDAR.provenance.strip()
+
+
+def test_shipped_calendar_covers_2027_through_october() -> None:
+    expected_2027 = {
+        date(2027, 1, 1), date(2027, 2, 8), date(2027, 2, 9), date(2027, 3, 1), date(2027, 5, 3),
+        date(2027, 5, 5), date(2027, 5, 13), date(2027, 7, 19), date(2027, 8, 16), date(2027, 9, 14),
+        date(2027, 9, 15), date(2027, 9, 16), date(2027, 10, 4), date(2027, 10, 11),
+    }
+    assert {d for d in KRX_CALENDAR.closed_weekdays if d.year == 2027} == expected_2027
+    opening = KRX_CALENDAR.shifted_sessions[date(2027, 1, 4)]
+    assert (opening.open_at.hour, opening.open_at.minute) == (10, 0)
+    assert (opening.close_at.hour, opening.close_at.minute) == (15, 30)
 
 
 def _base_kwargs(**overrides):

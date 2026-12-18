@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import date
+from datetime import date, timedelta
 
 from src.config.credential_expiry import CredentialExpiry
 from src.config.krx_calendar import KrxCalendar
@@ -77,11 +77,10 @@ def test_calendar_horizon_treated_as_expiry() -> None:
     from src.config.krx_calendar import KRX_CALENDAR
     from src.tools.expiry_notices import evaluate_expiries
 
-    today = date(2026, 12, 11)
-    assert (KRX_CALENDAR.verified_through - today).days == 20
+    today = KRX_CALENDAR.verified_through - timedelta(days=20)
     report = evaluate_expiries(today, credentials=())
 
-    assert "krx_calendar:d20:2026-12-31" in report.notices
+    assert f"krx_calendar:d20:{KRX_CALENDAR.verified_through.isoformat()}" in report.notices
     assert report.warnings == ()
 
 
