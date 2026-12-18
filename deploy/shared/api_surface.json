@@ -1,6 +1,6 @@
 {
  "schema_version": 1,
- "generated_at": "2026-12-11T14:35:36+00:00",
+ "generated_at": "2026-12-18T13:47:04+00:00",
  "projects": {
   "kca": {
    "/api/dostk/chart": {
@@ -968,14 +968,6 @@
     ]
    },
    "/uapi/domestic-stock/v1/trading/order-cash": {
-    "brokers": [
-     "kis"
-    ],
-    "files": [
-     "src/integrations/kis/client.py"
-    ]
-   },
-   "/uapi/hashkey": {
     "brokers": [
      "kis"
     ],
