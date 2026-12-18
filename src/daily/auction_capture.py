@@ -1539,14 +1539,16 @@ async def _run_async(
     import os
 
     from src.api.kis.client import KisApiClient
+    from src.api.kis.rate_limit import AdmissionClass
 
-    def _client(cred: KisCredential) -> Any:
+    def _client(cred: KisCredential, admission_class: AdmissionClass | None = None) -> Any:
         return KisApiClient(
             cred.app_key,
             cred.app_secret,
             "",
             cred.hts_id,
             token_file=str(token_cache_path(cred.app_key, settings.KIS_TOKEN_CACHE_DIR)),
+            admission_class=admission_class,
         )
 
     env = dict(os.environ)
@@ -1562,7 +1564,8 @@ async def _run_async(
             )
         except ValueError:
             logger.warning("[DATA] stage=auction_capture status=HANDOFF_DISABLED reason=config")
-    handoff_clients = [_client(cred) for cred in handoff_creds]
+    # Borrowed decision-shard keys must yield to critical decision callers (finalize-close 15:30:30) on the shared ledger.
+    handoff_clients = [_client(cred, AdmissionClass.BULK) for cred in handoff_creds]
     handoff_labels = tuple(cred.slot for cred in handoff_creds)
     store = CaptureStore(_capture_root(profile))
     trading_day = date.fromisoformat(snapshot_date)

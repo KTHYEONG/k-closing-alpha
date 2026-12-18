@@ -27,6 +27,29 @@ def test_kis_client_instances_share_process_global_rate_limiter() -> None:
     assert not hasattr(a, "semaphore")
 
 
+def test_admission_class_override_binds_bounded_limiter(monkeypatch) -> None:
+    from src import settings
+    from src.api.kis.rate_limit import AdmissionClass
+
+    monkeypatch.setattr(settings, "BROKER_ADMISSION_CLASS", "critical")
+    bulk = KisApiClient(app_key="ADMISSION_BULK", app_secret="s", admission_class=AdmissionClass.BULK)
+    default = KisApiClient(app_key="ADMISSION_BULK", app_secret="s")
+
+    assert bulk.rate_limiter is not default.rate_limiter
+    assert bulk.rate_limiter._state_path == default.rate_limiter._state_path
+    assert bulk.rate_limiter._max_lead_seconds == settings.BROKER_ADMISSION_BULK_MAX_LEAD_SECONDS
+
+
+def test_admission_class_none_keeps_process_class_limiter(monkeypatch) -> None:
+    from src import settings
+
+    monkeypatch.setattr(settings, "BROKER_ADMISSION_CLASS", "critical")
+    a = KisApiClient(app_key="ADMISSION_NONE", app_secret="s")
+    b = KisApiClient(app_key="ADMISSION_NONE", app_secret="s", admission_class=None)
+
+    assert a.rate_limiter is b.rate_limiter
+
+
 def test_handle_request_reacquires_rate_limit_slot_on_every_retry(monkeypatch) -> None:
     import asyncio
 

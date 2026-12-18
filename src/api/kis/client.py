@@ -32,7 +32,7 @@ from src.api.kis.key_pool import (
     select_data_credential,
     token_cache_path,
 )
-from src.api.kis.rate_limit import get_host_rate_limiter, resolve_admission_dir
+from src.api.kis.rate_limit import AdmissionClass, get_host_rate_limiter, resolve_admission_dir
 from src.api.shared_token import TokenStoreLockTimeout
 from src.tools.alerts import redact_for_egress
 
@@ -107,6 +107,7 @@ class KisApiClient:
         token_file: str | os.PathLike[str] | None = None,
         rest_tps: float | None = None,
         tps_retry: KisTpsRetryPolicy = KIS_TPS_RETRY_LATENCY,
+        admission_class: AdmissionClass | None = None,
     ) -> None:
         self.tps_retry = tps_retry
         self.app_key = app_key or settings.KIS_API_CONFIG.get("app_key")
@@ -124,7 +125,11 @@ class KisApiClient:
             raise ValueError(f"rest_tps must be positive, got {rest_tps}")
         else:
             max_rate = float(rest_tps)
-        self.rate_limiter = get_host_rate_limiter(resolve_admission_dir() / f"tps_{kis_key_id(self.app_key or '')}.state", max_rate)
+        self.rate_limiter = get_host_rate_limiter(
+            resolve_admission_dir() / f"tps_{kis_key_id(self.app_key or '')}.state",
+            max_rate,
+            admission_class=admission_class,
+        )
 
     def create_session(self, *, timeout: aiohttp.ClientTimeout | None = None) -> aiohttp.ClientSession:
         """최적화된 커넥터와 bounded request timeout을 가진 세션을 생성합니다."""

@@ -9,6 +9,7 @@ from typing import Any
 
 import pytest
 
+from src.api.kis.rate_limit import AdmissionClass
 from src.execution.paper_broker import HeldRoster
 
 
@@ -996,7 +997,15 @@ def test_run_async_builds_clients(tmp_path, monkeypatch) -> None:
     created: list[Any] = []
 
     class _Client:
-        def __init__(self, app_key: str, app_secret: str, account_id: str, hts_id: str, token_file: str | None = None) -> None:
+        def __init__(
+            self,
+            app_key: str,
+            app_secret: str,
+            account_id: str,
+            hts_id: str,
+            token_file: str | None = None,
+            admission_class: Any = None,
+        ) -> None:
             created.append((app_key, token_file))
             self._token_file = token_file
 
@@ -2978,8 +2987,16 @@ def _run_async_stubs(monkeypatch, created: list[Any], captured: dict[str, Any]) 
         hts_id = "hts"
 
     class _Client:
-        def __init__(self, app_key: str, app_secret: str, account_id: str, hts_id: str, token_file: str | None = None) -> None:
-            created.append(app_key)
+        def __init__(
+            self,
+            app_key: str,
+            app_secret: str,
+            account_id: str,
+            hts_id: str,
+            token_file: str | None = None,
+            admission_class: Any = None,
+        ) -> None:
+            created.append((app_key, admission_class))
             self.app_key = app_key
 
         def create_session(self) -> _Session:
@@ -3007,7 +3024,7 @@ def test_handoff_config_error_is_non_fatal(tmp_path, monkeypatch, caplog) -> Non
     from src.daily import auction_capture
 
     caplog.set_level(logging.WARNING, logger=auction_capture.logger.name)
-    created: list[str] = []
+    created: list[Any] = []
     captured: dict[str, Any] = {}
     _run_async_stubs(monkeypatch, created, captured)
     monkeypatch.delenv("KIS_DATA_SLOTS", raising=False)
@@ -3026,7 +3043,7 @@ def test_handoff_config_error_is_non_fatal(tmp_path, monkeypatch, caplog) -> Non
 def test_handoff_wiring_builds_borrowed_clients(tmp_path, monkeypatch) -> None:
     from src.daily import auction_capture
 
-    created: list[str] = []
+    created: list[Any] = []
     captured: dict[str, Any] = {}
     _run_async_stubs(monkeypatch, created, captured)
     monkeypatch.setenv("KIS_DATA_SLOTS", "1,2,3,4,5")
@@ -3040,13 +3057,34 @@ def test_handoff_wiring_builds_borrowed_clients(tmp_path, monkeypatch) -> None:
 
     assert [c.app_key for c in captured["handoff_clients"]] == ["key-5"]
     assert captured["handoff_labels"] == ("DATA_5",)
-    assert created == ["key-research", "key-5"]
+    assert created == [("key-research", None), ("key-5", AdmissionClass.BULK)]
+
+
+def test_handoff_clients_use_bulk_admission(tmp_path, monkeypatch) -> None:
+    from src.daily import auction_capture
+
+    created: list[Any] = []
+    captured: dict[str, Any] = {}
+    _run_async_stubs(monkeypatch, created, captured)
+    monkeypatch.setenv("KIS_DATA_SLOTS", "1,2,3,4,5")
+    monkeypatch.setenv("KIS_DECISION_SHARD_SLOTS", "1,5")
+    monkeypatch.setenv("KIS_DATA_1_APP_KEY", "key-1")
+    monkeypatch.setenv("KIS_DATA_1_APP_SECRET", "sec-1")
+    monkeypatch.setenv("KIS_DATA_5_APP_KEY", "key-5")
+    monkeypatch.setenv("KIS_DATA_5_APP_SECRET", "sec-5")
+
+    asyncio.run(auction_capture._run_async("2026-09-17", "close", _handoff_profile(tmp_path)))
+
+    handoff_keys = {c.app_key for c in captured["handoff_clients"]}
+    assert handoff_keys == {"key-5"}
+    assert [cls for key, cls in created if key in handoff_keys] == [AdmissionClass.BULK]
+    assert [cls for key, cls in created if key not in handoff_keys] == [None]
 
 
 def test_handoff_disabled_by_default(tmp_path, monkeypatch) -> None:
     from src.daily import auction_capture
 
-    created: list[str] = []
+    created: list[Any] = []
     captured: dict[str, Any] = {}
     _run_async_stubs(monkeypatch, created, captured)
     monkeypatch.setenv("KIS_DATA_SLOTS", "1,2,3,4,5")
@@ -3056,7 +3094,7 @@ def test_handoff_disabled_by_default(tmp_path, monkeypatch) -> None:
 
     asyncio.run(auction_capture._run_async("2026-09-17", "close", _profile(tmp_path)))
 
-    assert created == ["key-research"]
+    assert created == [("key-research", None)]
     assert captured["handoff_clients"] == []
     assert captured["handoff_labels"] == ()
 
