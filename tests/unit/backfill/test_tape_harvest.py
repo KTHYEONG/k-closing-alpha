@@ -1136,3 +1136,34 @@ def test_outcome_carries_failure_and_retries_and_clean_walk_has_none(tmp_path) -
         )
     )
     assert clean.failure == "" and clean.page_retries_used == 0
+
+
+def test_replace_group_line_summarizes_unchanged_results(tmp_path, monkeypatch, caplog) -> None:
+    import logging
+
+    from src.data.capture_contracts import CoverageEntry
+
+    store = CaptureStore(tmp_path / "capture")
+    pub = th.TickTapePublisher(store=store, profile=_profile(tmp_path), flush_rows=10**9)
+    stored = {"AAA": 2, "BBB": 2, "CCC": 0}
+    monkeypatch.setattr(th.TickTapePublisher, "_stored_counts", staticmethod(lambda day, session: stored))
+    monkeypatch.setattr(th.TickTapePublisher, "_guard", lambda self, result: None)
+    monkeypatch.setattr(th.TickTapePublisher, "_write_group", lambda self, day, session, certified: 0)
+    monkeypatch.setattr(th.TickTapePublisher, "_publish_group_manifest", lambda self, *a, **k: None)
+
+    def _result(symbol: str, rows: int, status: CaptureStatus) -> th.TapeDayResult:
+        entry = CoverageEntry.model_construct(symbol=symbol, status=status)
+        frame = pd.DataFrame({"symbol": [symbol] * rows})
+        return th.TapeDayResult(symbol=symbol, day=_DAY, session="regular", frame=frame, entry=entry)
+
+    pub.add(_result("AAA", 3, CaptureStatus.COMPLETE))
+    pub.add(_result("BBB", 2, CaptureStatus.COMPLETE))
+    pub.add(_result("CCC", 0, CaptureStatus.NO_TRADES))
+    with caplog.at_level(logging.INFO, logger="src.backfill.intraday.tape_harvest"):
+        pub.flush()
+    infos = [r.getMessage() for r in caplog.records if r.levelno == logging.INFO]
+    assert len([m for m in infos if "stage=tape_replace symbol=" in m]) == 1
+    assert "stage=tape_replace symbol=AAA" in " ".join(infos)
+    groups = [m for m in infos if "stage=tape_replace_group" in m]
+    assert len(groups) == 1
+    assert "n=3 changed=1 rows_before=4 rows_after=5" in groups[0]

@@ -17,7 +17,7 @@ from dataclasses import dataclass
 from datetime import datetime, time, timedelta
 from pathlib import Path
 from time import monotonic
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any, Final, cast
 from zoneinfo import ZoneInfo
 
 import aiohttp
@@ -35,11 +35,21 @@ from src.api.kis.key_pool import (
 from src.api.kis.rate_limit import AdmissionClass, get_host_rate_limiter, resolve_admission_dir
 from src.api.shared_token import TokenStoreLockTimeout
 from src.tools.alerts import redact_for_egress
+from src.utils.log_tally import LogTally
 
 if TYPE_CHECKING:
     from src.data.capture_contracts import BrokerPayload, PageObserver
 
 logger = logging.getLogger(__name__)
+
+_TPS_RETRY_SUMMARY_WINDOW_S: Final[float] = 60.0
+_TPS_RETRY_TALLY = LogTally(
+    logger,
+    "[EXEC] stage=kis_request status=TPS_RETRY_SUMMARY",
+    key_fields=("key_id", "kind"),
+    value_fields=("attempt", "penalty_s", "wait_s"),
+    window_s=_TPS_RETRY_SUMMARY_WINDOW_S,
+)
 
 KIS_REST_TPS_PER_APP_KEY: float = 18.0  # Vendor-documented per-account live limit (KIS).
 _NETWORK_MAX_ATTEMPTS: int = 5
@@ -493,7 +503,7 @@ class KisApiClient:
             )
             penalty = 0.0
         wait = self._tps_wait(attempt)
-        logger.info(
+        logger.debug(
             "[EXEC] stage=kis_request status=TPS_RETRY tr_id=%s key_id=%s kind=%s attempt=%d/%d wait_s=%.1f penalty_s=%.2f",
             tr_label,
             key_id,
@@ -502,6 +512,9 @@ class KisApiClient:
             len(self.tps_retry.waits),
             wait,
             penalty,
+        )
+        _TPS_RETRY_TALLY.add(
+            (key_id, kind), item=tr_label, attempt=attempt + 1, penalty_s=penalty, wait_s=wait
         )
         await asyncio.sleep(wait)
 

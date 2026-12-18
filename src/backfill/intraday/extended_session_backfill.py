@@ -1054,6 +1054,7 @@ async def run_extended_session_backfill(
     ordered = sorted(tasks, key=lambda task: (task.snapshot_date, task.session))
     max_rows = int(profile.COLLECTION_ARCHIVE_PUBLISH_ROWS)
     done = 0
+    tasks_noop = 0
     complete = 0
     no_trades = 0
     not_listed = 0
@@ -1309,8 +1310,11 @@ async def run_extended_session_backfill(
             failed += task_failed
             deterministic_failed += task_deterministic_failed
             done += 1
+            if not pending:
+                tasks_noop += 1
             elapsed = (clock() - started).total_seconds()
-            logger.info(
+            logger.log(
+                logging.INFO if pending else logging.DEBUG,
                 "[DATA] stage=extended_backfill date=%s session=%s pending=%d complete=%d no_trades=%d not_listed=%d failed=%d deterministic_failed=%d repaired=%d adjusted=%d basis_failed=%d pending_conflict=%d elapsed_s=%.1f",
                 task.snapshot_date,
                 task.session,
@@ -1326,7 +1330,10 @@ async def run_extended_session_backfill(
                 pending_conflict,
                 elapsed,
             )
-    logger.info("[DATA] stage=extended_backfill_adjusted_copy adjusted_kept=%d tasks_done=%d", adjusted_kept, done)
+    logger.info(
+        "[DATA] stage=extended_backfill_adjusted_copy adjusted_kept=%d tasks_done=%d tasks_noop=%d",
+        adjusted_kept, done, tasks_noop,
+    )
     if unreadable:
         raise OSError(f"Cannot read existing partition evidence for tasks {unreadable}")
     return ExtendedBackfillSummary(

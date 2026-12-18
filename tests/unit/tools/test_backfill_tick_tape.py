@@ -371,7 +371,7 @@ def test_guard_stop_reports_remaining(tmp_path, monkeypatch, caplog) -> None:
         "collect_tape_needs",
         lambda *a, **k: [tr.Need(symbol="005930", day="2026-09-02", session="regular", venue="KRX")],
     )
-    with caplog.at_level("INFO"):
+    with caplog.at_level("DEBUG"):
         btt.main(
             [
                 "--start",
@@ -386,6 +386,7 @@ def test_guard_stop_reports_remaining(tmp_path, monkeypatch, caplog) -> None:
             ]
         )
     assert "GUARD_STOP" in caplog.text
+    assert any(r.levelname == "WARNING" and "stage=tape_walk_end" in r.getMessage() and "unresolved=2026-09-02" in r.getMessage() for r in caplog.records)
     assert not tick_partition_path("2026-09-02", "regular").exists()
 
 

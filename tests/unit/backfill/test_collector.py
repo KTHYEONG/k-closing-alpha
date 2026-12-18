@@ -3724,3 +3724,48 @@ def test_drop_kis_closing_call_carry_rows_empty_frame() -> None:
 
     assert result.empty
     assert list(result.columns) == list(empty.columns)
+
+
+def test_fragment_info_is_summary_only(monkeypatch, caplog) -> None:
+    import logging
+    from datetime import date
+
+    from src.backfill.intraday import collector as col
+    from src.data.capture_contracts import CaptureDataset
+    from src.utils.log_tally import LogTally
+
+    class _Clock:
+        now = 0.0
+
+        def __call__(self) -> float:
+            return self.now
+
+    tally = LogTally(
+        col.logger,
+        "[DATA] stage=intraday_fragment status=SUMMARY",
+        key_fields=("dataset", "reason"),
+        value_fields=("rows",),
+        window_s=col._FRAGMENT_SUMMARY_WINDOW_S,
+        clock=_Clock(),
+    )
+    monkeypatch.setattr(col, "_FRAGMENT_TALLY", tally)
+
+    class _Store:
+        def publish_frame(self, frame, *, context):
+            return object()
+
+    store = _Store()
+    with caplog.at_level(logging.DEBUG, logger=col.logger.name):
+        for symbol, rows in (("005930", 3), ("000660", 1)):
+            col._stage_fragment(
+                store, run_id="run-1", trading_day=date(2026, 1, 2), dataset=CaptureDataset.TRADE_TICKS,
+                symbol=symbol, session="regular", frame=pd.DataFrame({"a": list(range(rows))}),
+                reason="out_of_window",
+            )
+        tally.flush()
+    infos = [r.getMessage() for r in caplog.records if r.levelno == logging.INFO]
+    assert not [m for m in infos if "stage=intraday_fragment symbol=" in m]
+    summaries = [m for m in infos if "status=SUMMARY" in m]
+    assert len(summaries) == 1
+    assert "n=2 rows_sum=4 rows_max=3" in summaries[0]
+    assert "top=005930:3,000660:1" in summaries[0]

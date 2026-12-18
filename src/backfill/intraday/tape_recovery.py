@@ -841,7 +841,7 @@ async def run_walk_tasks(
                 int(outcome.page_retries_used),
             )
         if outcome.unresolved_days:
-            logger.info(
+            logger.debug(
                 "[DATA] stage=tape_backfill symbol=%s venue=%s status=GUARD_STOP remaining_days=%d",
                 task.symbol,
                 task.venue,

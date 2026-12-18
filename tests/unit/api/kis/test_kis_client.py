@@ -820,7 +820,7 @@ def test_each_tps_retry_logs_one_record_with_kind(monkeypatch, caplog) -> None:
     monkeypatch.setattr(client.rate_limiter, "acquire", no_acquire)
     session_get, _calls = _scripted_session([_HTTP_429, _TPS_REJECT, _OK])
 
-    with caplog.at_level(logging.INFO, logger="src.api.kis.client"):
+    with caplog.at_level(logging.DEBUG, logger="src.api.kis.client"):
         out = asyncio.run(client._handle_request(session_get, "http://x", headers={"authorization": "Bearer T"}))
 
     assert out["rt_cd"] == "0"
@@ -908,7 +908,7 @@ def test_penalize_on_tps_limit(monkeypatch, caplog) -> None:
     monkeypatch.setattr(client.rate_limiter, "acquire", no_acquire)
     session_get, _calls = _scripted_session([_TPS_REJECT, _OK])
 
-    with caplog.at_level(logging.INFO, logger="src.api.kis.client"):
+    with caplog.at_level(logging.DEBUG, logger="src.api.kis.client"):
         out = asyncio.run(client._handle_request(session_get, "http://x", headers={"authorization": "Bearer T"}))
 
     assert out["rt_cd"] == "0"
@@ -928,7 +928,7 @@ def test_penalize_on_http_429(monkeypatch, caplog) -> None:
     monkeypatch.setattr(client.rate_limiter, "acquire", no_acquire)
     session_get, _calls = _scripted_session([_HTTP_429, _OK])
 
-    with caplog.at_level(logging.INFO, logger="src.api.kis.client"):
+    with caplog.at_level(logging.DEBUG, logger="src.api.kis.client"):
         out = asyncio.run(client._handle_request(session_get, "http://x", headers={"authorization": "Bearer T"}))
 
     assert out["rt_cd"] == "0"
@@ -983,7 +983,7 @@ def test_penalty_failure_is_non_fatal(monkeypatch, caplog) -> None:
     monkeypatch.setattr(client.rate_limiter, "acquire", no_acquire)
     session_get, _calls = _scripted_session([_TPS_REJECT, _OK])
 
-    with caplog.at_level(logging.INFO, logger="src.api.kis.client"):
+    with caplog.at_level(logging.DEBUG, logger="src.api.kis.client"):
         out = asyncio.run(client._handle_request(session_get, "http://x", headers={"authorization": "Bearer T"}))
 
     assert out["rt_cd"] == "0"
@@ -1032,3 +1032,44 @@ def test_penalty_reaches_real_shared_ledger(monkeypatch) -> None:
     assert out["rt_cd"] == "0"
     assert float(state_file.read_text()) >= before + 0.29
 
+
+
+def test_tps_retries_summarized_at_info(monkeypatch, caplog) -> None:
+    import asyncio
+    import logging
+
+    import src.api.kis.client as client_mod
+    from src.utils.log_tally import LogTally
+
+    class _Clock:
+        now = 0.0
+
+        def __call__(self) -> float:
+            return self.now
+
+    tally = LogTally(
+        client_mod.logger,
+        "[EXEC] stage=kis_request status=TPS_RETRY_SUMMARY",
+        key_fields=("key_id", "kind"),
+        value_fields=("attempt", "penalty_s", "wait_s"),
+        window_s=client_mod._TPS_RETRY_SUMMARY_WINDOW_S,
+        clock=_Clock(),
+    )
+    monkeypatch.setattr(client_mod, "_TPS_RETRY_TALLY", tally)
+    KisApiClient, no_acquire, _sleeps = _patch_request_seams(monkeypatch)
+    client = KisApiClient(app_key="k", app_secret="s")
+    client.token = "T"
+    monkeypatch.setattr(client.rate_limiter, "acquire", no_acquire)
+    session_get, _calls = _scripted_session([_HTTP_429, _TPS_REJECT, _OK])
+
+    with caplog.at_level(logging.DEBUG, logger="src.api.kis.client"):
+        out = asyncio.run(client._handle_request(session_get, "http://x", headers={"authorization": "Bearer T"}))
+        tally.flush()
+
+    assert out["rt_cd"] == "0"
+    infos = [r.getMessage() for r in caplog.records if r.levelno == logging.INFO]
+    assert not [m for m in infos if "status=TPS_RETRY " in m]
+    summaries = [m for m in infos if "status=TPS_RETRY_SUMMARY" in m]
+    assert len(summaries) == 2
+    assert any("kind=http_429 n=1 " in m for m in summaries)
+    assert any("kind=tps_limit n=1 " in m for m in summaries)

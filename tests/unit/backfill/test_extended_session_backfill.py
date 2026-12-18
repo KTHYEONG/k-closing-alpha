@@ -1662,3 +1662,23 @@ def test_regular_backfill_follows_sessions_arg() -> None:
 
     assert _select_backfill_tasks([], regular_plan, run_extended=False, run_regular=True) == [regular_task]
     assert _select_backfill_tasks([], regular_plan, run_extended=False, run_regular=False) == []
+
+
+def test_noop_tasks_demoted_to_debug(env, caplog) -> None:
+    import logging
+
+    profile, store, ledger = env
+    done_day, work_day, settled = "2026-03-02", "2026-03-03", "000001"
+    ledger.record(done_day, "nxt_aftermarket", [_entry(settled, CaptureStatus.COMPLETE)],
+                  run_id="seed", attempted_at=datetime.now(SEOUL))
+    tasks = [
+        ExtendedBackfillTask(done_day, "nxt_aftermarket", (settled,)),
+        ExtendedBackfillTask(work_day, "nxt_aftermarket", ("000003",)),
+    ]
+    with caplog.at_level(logging.DEBUG, logger="src.backfill.intraday.extended_session_backfill"):
+        _run(profile, store, ledger, [_FakeKis(work_day, traded={"000003"})], tasks, _raw_ref(work_day, {"000003"}))
+    infos = [r.getMessage() for r in caplog.records if r.levelno == logging.INFO]
+    per_task = [m for m in infos if "stage=extended_backfill date=" in m]
+    assert len(per_task) == 1 and f"date={work_day}" in per_task[0]
+    adjusted = [m for m in infos if "stage=extended_backfill_adjusted_copy" in m]
+    assert len(adjusted) == 1 and "tasks_noop=1" in adjusted[0]

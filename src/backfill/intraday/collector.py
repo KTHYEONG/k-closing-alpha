@@ -58,8 +58,18 @@ from src.data.capture_contracts import (
 from src.data.capture_store import CaptureStore
 from src.data.capture_store import resolve_capture_root as _capture_root
 from src.data.intraday_schema import normalize_bar_frame, normalize_tick_frame
+from src.utils.log_tally import LogTally
 
 logger = logging.getLogger(__name__)
+
+_FRAGMENT_SUMMARY_WINDOW_S: Final[float] = 300.0
+_FRAGMENT_TALLY = LogTally(
+    logger,
+    "[DATA] stage=intraday_fragment status=SUMMARY",
+    key_fields=("dataset", "reason"),
+    value_fields=("rows",),
+    window_s=_FRAGMENT_SUMMARY_WINDOW_S,
+)
 
 _EXHAUSTED_TERMINALS = frozenset({"exhausted", "crossed_target_date", "crossed_time_floor"})
 _NONCERTIFIED = frozenset({CaptureStatus.PARTIAL, CaptureStatus.FAILED, CaptureStatus.UNKNOWN})
@@ -330,7 +340,8 @@ def _stage_fragment(
         session=session,
     )
     ref = store.publish_frame(frame, context=context)
-    logger.info("[DATA] stage=intraday_fragment symbol=%s dataset=%s reason=%s rows=%d", symbol, dataset.value, reason, len(frame))
+    logger.debug("[DATA] stage=intraday_fragment symbol=%s dataset=%s reason=%s rows=%d", symbol, dataset.value, reason, len(frame))
+    _FRAGMENT_TALLY.add((dataset.value, reason), item=symbol, weight=float(len(frame)), rows=len(frame))
     return ref
 
 

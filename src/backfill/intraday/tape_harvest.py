@@ -624,8 +624,13 @@ class TickTapePublisher:
             published_entries = [r.entry for r in items]
             if certified:
                 stored = self._stored_counts(day, session)
-                for r in certified:
-                    self._log_replace(day, session, r, stored)
+                replaced = [self._log_replace(day, session, r, stored) for r in certified]
+                changed = sum(1 for before, after in replaced if before != after)
+                logger.info(
+                    "[DATA] stage=tape_replace_group day=%s session=%s n=%d changed=%d rows_before=%d rows_after=%d",
+                    day, session, len(certified), changed,
+                    sum(before for before, _ in replaced), sum(after for _, after in replaced),
+                )
                 try:
                     written = self._write_group(day, session, certified)
                 except ValueError as exc:
@@ -684,13 +689,16 @@ class TickTapePublisher:
         return {str(k): int(v) for k, v in stored["symbol"].astype(str).value_counts().items()}
 
     @staticmethod
-    def _log_replace(day: str, session: str, result: TapeDayResult, stored: Mapping[str, int]) -> None:
+    def _log_replace(day: str, session: str, result: TapeDayResult, stored: Mapping[str, int]) -> tuple[int, int]:
         symbol = str(result.entry.symbol)
+        before = int(stored.get(symbol, 0))
         after = int(len(result.frame)) if result.entry.status == CaptureStatus.COMPLETE else 0
-        logger.info(
+        logger.log(
+            logging.INFO if before != after else logging.DEBUG,
             "[DATA] stage=tape_replace symbol=%s day=%s session=%s before=%d after=%d",
-            symbol, day, session, int(stored.get(symbol, 0)), after,
+            symbol, day, session, before, after,
         )
+        return before, after
 
     def _publish_group_manifest(self, day: str, session: str, seq: int, entries: list[CoverageEntry]) -> None:
         refs: list[Any] = []
