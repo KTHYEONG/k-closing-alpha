@@ -30,7 +30,7 @@ def _run(start: str | None, lines: list[str]) -> dict[str, Any]:
     emitted: list[tuple[str, str, dict[str, Any]]] = []
 
     def fake_jr(units: Any, since: Any, until: Any = None, pat: str | None = None, fmt: str = "cat") -> list[str]:
-        source = starting if fmt == "short-iso" else lines
+        source = starting + lines if fmt == "short-iso" else lines
         return [line for line in source if pat is None or re.search(pat, line)]
 
     namespace: dict[str, Any] = {
@@ -52,11 +52,11 @@ def _run(start: str | None, lines: list[str]) -> dict[str, Any]:
 
 
 def _uni(hms: str) -> str:
-    return f"2026-11-30 {hms} universe stage=tape_universe n=1800"
+    return f"2026-11-30T{hms}+0900 host kca-run[1]: stage=tape_universe n=1800"
 
 
 def _rep(hms: str, body: str) -> str:
-    return f"2026-11-30 {hms} report stage=tape_sweep_report {body}"
+    return f"2026-11-30T{hms}+0900 host kca-run[1]: stage=tape_sweep_report {body}"
 
 
 def test_c17_passes_on_fast_run() -> None:
@@ -74,7 +74,7 @@ def test_c17_scan_excludes_archive_wait() -> None:
 def test_c17_fails_on_zero_walk_deadline() -> None:
     got = _run(
         "20:55:22",
-        [_uni("21:22:31"), "2026-11-30 21:22:31 sweep status=DEADLINE", _rep("21:23:00", "needs=2466 pages=0")],
+        [_uni("21:22:31"), "2026-11-30T21:22:31+0900 host kca-run[1]: sweep status=DEADLINE", _rep("21:23:00", "needs=2466 pages=0")],
     )
     assert got["status"] == "FAIL"
     assert got["deadline"] == 1
@@ -83,13 +83,13 @@ def test_c17_fails_on_zero_walk_deadline() -> None:
 def test_c17_warns_on_partial_deadline() -> None:
     got = _run(
         "20:35:00",
-        [_uni("20:50:00"), "2026-11-30 21:12:00 sweep status=DEADLINE", _rep("21:13:00", "needs=1598 pages=1038")],
+        [_uni("20:50:00"), "2026-11-30T21:12:00+0900 host kca-run[1]: sweep status=DEADLINE", _rep("21:13:00", "needs=1598 pages=1038")],
     )
     assert got["status"] == "WARN"
 
 
 def test_c17_noop_passes() -> None:
-    got = _run("20:35:00", [_uni("20:39:00"), "2026-11-30 20:40:00 sweep stage=tape_sweep status=NOOP"])
+    got = _run("20:35:00", [_uni("20:39:00"), "2026-11-30T20:40:00+0900 host kca-run[1]: sweep stage=tape_sweep status=NOOP"])
     assert got["status"] == "PASS"
     assert got["needs"] == 0 and got["pages"] == 0
 

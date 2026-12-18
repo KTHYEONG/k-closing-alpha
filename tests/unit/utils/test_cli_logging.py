@@ -34,6 +34,49 @@ def test_existing_handlers_respected(monkeypatch) -> None:
     assert root.handlers == [sentinel]
 
 
+def _formatted_under(monkeypatch, env_value: str | None, fmt: str) -> str:
+    from src.utils.cli_logging import configure_cli_logging
+
+    root = logging.getLogger()
+    monkeypatch.setattr(root, "handlers", [])
+    if env_value is None:
+        monkeypatch.delenv("JOURNAL_STREAM", raising=False)
+    else:
+        monkeypatch.setenv("JOURNAL_STREAM", env_value)
+
+    configure_cli_logging(fmt)
+    handler = root.handlers[-1]
+    try:
+        record = logging.LogRecord("probe", logging.INFO, __file__, 1, "x", None, None)
+        return handler.format(record)
+    finally:
+        root.removeHandler(handler)
+
+
+def test_journal_drops_asctime(monkeypatch) -> None:
+    from src.utils.cli_logging import CLI_LOG_FORMAT_TIMESTAMPED
+
+    assert _formatted_under(monkeypatch, "8:123", CLI_LOG_FORMAT_TIMESTAMPED) == "[INFO] x"
+
+
+def test_no_journal_keeps_asctime(monkeypatch) -> None:
+    from src.utils.cli_logging import CLI_LOG_FORMAT_TIMESTAMPED
+
+    out = _formatted_under(monkeypatch, None, CLI_LOG_FORMAT_TIMESTAMPED)
+    assert out.endswith("[INFO] x")
+    assert out[:4].isdigit()
+
+
+def test_journal_custom_format(monkeypatch) -> None:
+    assert _formatted_under(monkeypatch, "8:123", "%(asctime)s %(levelname)s %(message)s") == "INFO x"
+
+
+def test_plain_format_untouched(monkeypatch) -> None:
+    from src.utils.cli_logging import CLI_LOG_FORMAT_PLAIN
+
+    assert _formatted_under(monkeypatch, "8:123", CLI_LOG_FORMAT_PLAIN) == "x"
+
+
 def _is_logging_config_call(call: ast.Call) -> bool:
     func = call.func
     if isinstance(func, ast.Attribute) and isinstance(func.value, ast.Name):

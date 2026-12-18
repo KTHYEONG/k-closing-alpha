@@ -188,6 +188,9 @@ argv=(/usr/bin/docker run --rm --log-opt max-size=10m --log-opt max-file=3 --nam
 for resource_value in ${resources[@]+"${resources[@]}"}; do
   argv+=("$resource_value")
 done
+if [[ -n ${JOURNAL_STREAM-} ]]; then
+  argv+=(-e JOURNAL_STREAM)
+fi
 argv+=(--env-file "${HOME}/quant-secrets/k-closing-alpha.env")
 if [[ $kis_data == 1 ]]; then
   argv+=(--env-file "${HOME}/quant-secrets/kis-data.env")

@@ -30,8 +30,10 @@ def _git_show(rev_path: str) -> bytes:
     return proc.stdout
 
 
-def _print_argv(args: list[str], home: str | None = SENTINEL_HOME) -> subprocess.CompletedProcess[bytes]:
-    env = {"PATH": os.environ["PATH"]}
+def _print_argv(
+    args: list[str], home: str | None = SENTINEL_HOME, extra_env: dict[str, str] | None = None
+) -> subprocess.CompletedProcess[bytes]:
+    env = {"PATH": os.environ["PATH"], **(extra_env or {})}
     if home is not None:
         env["HOME"] = home
     return subprocess.run(  # noqa: S603
@@ -42,8 +44,10 @@ def _print_argv(args: list[str], home: str | None = SENTINEL_HOME) -> subprocess
     )
 
 
-def _argv(args: list[str], home: str | None = SENTINEL_HOME) -> list[str]:
-    proc = _print_argv(args, home)
+def _argv(
+    args: list[str], home: str | None = SENTINEL_HOME, extra_env: dict[str, str] | None = None
+) -> list[str]:
+    proc = _print_argv(args, home, extra_env)
     assert proc.returncode == 0, proc.stderr
     parts = proc.stdout.split(b"\0")
     if parts and parts[-1] == b"":
@@ -154,6 +158,21 @@ def test_print_argv_never_executes(tmp_path: Path) -> None:
     assert proc.returncode == 0, proc.stderr
     assert not marker.exists()
     assert proc.stdout.split(b"\0")[0] == b"/usr/bin/docker"
+
+
+def test_forwards_journal_stream_when_set() -> None:
+    tokens = _argv(
+        ["collect", "--admission", "critical", "--", "uv", "run", "x"],
+        extra_env={"JOURNAL_STREAM": "8:1"},
+    )
+    pair = tokens.index("JOURNAL_STREAM")
+    assert tokens[pair - 1] == "-e"
+    assert pair < tokens.index("--env-file")
+
+
+def test_no_journal_stream_no_flag() -> None:
+    tokens = _argv(["collect", "--admission", "critical", "--", "uv", "run", "x"])
+    assert "JOURNAL_STREAM" not in tokens
 
 
 def test_resource_flags_precede_env_files() -> None:

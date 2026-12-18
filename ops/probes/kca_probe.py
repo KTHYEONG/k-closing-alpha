@@ -653,8 +653,8 @@ if W == "N":
     @check("C17")
     def _():
         # Scan is timed from unit start: the unit waits for the evening archive (After=), and a zero-walk run exits 0 with every need unprocessed.
-        L = jr("tape-sweep", at(D, "20:30:00"), at(D, "23:59:59"), pat=r"stage=(tape_universe|tape_sweep_report)|stage=tape_sweep status=NOOP|status=DEADLINE")
-        ts = lambda l: datetime.strptime(l[:19], "%Y-%m-%d %H:%M:%S").replace(tzinfo=KST)
+        L = jr("tape-sweep", at(D, "20:30:00"), at(D, "23:59:59"), pat=r"stage=(tape_universe|tape_sweep_report)|stage=tape_sweep status=NOOP|status=DEADLINE", fmt="short-iso")
+        ts = lambda l: datetime.fromisoformat(l.split()[0]).astimezone(KST)
         S = jr("tape-sweep", at(D, "20:30:00"), at(D, "23:59:59"), pat=r"Starting kca-tape-sweep\.service", fmt="short-iso")
         start = datetime.fromisoformat(S[-1].split()[0]) if S else None
         wait = round((start - at(D, "20:35:00")).total_seconds() / 60, 1) if start else None
