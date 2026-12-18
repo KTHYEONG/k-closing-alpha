@@ -483,15 +483,25 @@ class KisApiClient:
         return wait
 
     async def _sleep_tps_retry(self, attempt: int, tr_label: str, key_id: str, kind: str) -> None:
+        try:
+            penalty = self.rate_limiter.penalize()
+        except OSError as exc:
+            logger.warning(
+                "[SYS] stage=kis_request status=PENALTY_FAILED key_id=%s error=%s",
+                key_id,
+                type(exc).__name__,
+            )
+            penalty = 0.0
         wait = self._tps_wait(attempt)
         logger.info(
-            "[EXEC] stage=kis_request status=TPS_RETRY tr_id=%s key_id=%s kind=%s attempt=%d/%d wait_s=%.1f",
+            "[EXEC] stage=kis_request status=TPS_RETRY tr_id=%s key_id=%s kind=%s attempt=%d/%d wait_s=%.1f penalty_s=%.2f",
             tr_label,
             key_id,
             kind,
             attempt + 1,
             len(self.tps_retry.waits),
             wait,
+            penalty,
         )
         await asyncio.sleep(wait)
 

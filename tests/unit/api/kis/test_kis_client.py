@@ -711,6 +711,7 @@ def _scripted_session(responses):
 def _patch_request_seams(monkeypatch):
     import asyncio
 
+    from src.api.host_broker_contract import AsyncHostPacer
     from src.api.kis.client import KisApiClient
 
     async def _no_acquire() -> None:
@@ -722,6 +723,7 @@ def _patch_request_seams(monkeypatch):
         sleeps.append(seconds)
 
     monkeypatch.setattr(asyncio, "sleep", _record_sleep)
+    monkeypatch.setattr(AsyncHostPacer, "penalize", lambda _self: 0.0)
     return KisApiClient, _no_acquire, sleeps
 
 
@@ -879,3 +881,154 @@ def test_batch_callers_pass_batch_policy_and_decision_path_keeps_default() -> No
 
     decision = inspect.getsource(importlib.import_module("src.daily.finalize_close"))
     assert "tps_retry" not in decision
+
+
+def _recording_penalize(monkeypatch, returned: float = 0.3, error: BaseException | None = None) -> list[int]:
+    from src.api.host_broker_contract import AsyncHostPacer
+
+    calls: list[int] = []
+
+    def _penalize(_self) -> float:
+        calls.append(1)
+        if error is not None:
+            raise error
+        return returned
+
+    monkeypatch.setattr(AsyncHostPacer, "penalize", _penalize)
+    return calls
+
+
+def test_penalize_on_tps_limit(monkeypatch, caplog) -> None:
+    import logging
+
+    KisApiClient, no_acquire, _sleeps = _patch_request_seams(monkeypatch)
+    penalties = _recording_penalize(monkeypatch, returned=0.3)
+    client = KisApiClient(app_key="k", app_secret="s")
+    client.token = "T"
+    monkeypatch.setattr(client.rate_limiter, "acquire", no_acquire)
+    session_get, _calls = _scripted_session([_TPS_REJECT, _OK])
+
+    with caplog.at_level(logging.INFO, logger="src.api.kis.client"):
+        out = asyncio.run(client._handle_request(session_get, "http://x", headers={"authorization": "Bearer T"}))
+
+    assert out["rt_cd"] == "0"
+    assert len(penalties) == 1
+    retry_msgs = [r.getMessage() for r in caplog.records if "status=TPS_RETRY" in r.getMessage()]
+    assert len(retry_msgs) == 1
+    assert "penalty_s=0.30" in retry_msgs[0]
+
+
+def test_penalize_on_http_429(monkeypatch, caplog) -> None:
+    import logging
+
+    KisApiClient, no_acquire, _sleeps = _patch_request_seams(monkeypatch)
+    penalties = _recording_penalize(monkeypatch)
+    client = KisApiClient(app_key="k", app_secret="s")
+    client.token = "T"
+    monkeypatch.setattr(client.rate_limiter, "acquire", no_acquire)
+    session_get, _calls = _scripted_session([_HTTP_429, _OK])
+
+    with caplog.at_level(logging.INFO, logger="src.api.kis.client"):
+        out = asyncio.run(client._handle_request(session_get, "http://x", headers={"authorization": "Bearer T"}))
+
+    assert out["rt_cd"] == "0"
+    assert len(penalties) == 1
+    retry_msgs = [r.getMessage() for r in caplog.records if "status=TPS_RETRY" in r.getMessage()]
+    assert "kind=http_429" in retry_msgs[0]
+
+
+def test_no_penalty_on_network_retry(monkeypatch) -> None:
+    KisApiClient, no_acquire, _sleeps = _patch_request_seams(monkeypatch)
+    penalties = _recording_penalize(monkeypatch)
+    client = KisApiClient(app_key="k", app_secret="s")
+    client.token = "T"
+    monkeypatch.setattr(client.rate_limiter, "acquire", no_acquire)
+    calls = {"n": 0}
+
+    def _flaky_get(_url, **_kw):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise TimeoutError
+        return _scripted_session([_OK])[0](_url, **_kw)
+
+    out = asyncio.run(client._handle_request(_flaky_get, "http://x", headers={"authorization": "Bearer T"}))
+
+    assert out["rt_cd"] == "0"
+    assert penalties == []
+
+
+def test_no_penalty_on_plain_vendor_error(monkeypatch) -> None:
+    KisApiClient, no_acquire, _sleeps = _patch_request_seams(monkeypatch)
+    penalties = _recording_penalize(monkeypatch)
+    client = KisApiClient(app_key="k", app_secret="s")
+    client.token = "T"
+    monkeypatch.setattr(client.rate_limiter, "acquire", no_acquire)
+    other = {"status": 200, "body": {"rt_cd": "1", "msg_cd": "OPSQ0001", "msg1": "other"}}
+    session_get, calls = _scripted_session([other])
+
+    out = asyncio.run(client._handle_request(session_get, "http://x", headers={"authorization": "Bearer T"}))
+
+    assert out["msg_cd"] == "OPSQ0001"
+    assert calls["n"] == 1
+    assert penalties == []
+
+
+def test_penalty_failure_is_non_fatal(monkeypatch, caplog) -> None:
+    import logging
+
+    KisApiClient, no_acquire, _sleeps = _patch_request_seams(monkeypatch)
+    _recording_penalize(monkeypatch, error=OSError("read-only"))
+    client = KisApiClient(app_key="k", app_secret="s")
+    client.token = "T"
+    monkeypatch.setattr(client.rate_limiter, "acquire", no_acquire)
+    session_get, _calls = _scripted_session([_TPS_REJECT, _OK])
+
+    with caplog.at_level(logging.INFO, logger="src.api.kis.client"):
+        out = asyncio.run(client._handle_request(session_get, "http://x", headers={"authorization": "Bearer T"}))
+
+    assert out["rt_cd"] == "0"
+    failed = [r for r in caplog.records if "status=PENALTY_FAILED" in r.getMessage()]
+    assert len(failed) == 1
+    assert failed[0].levelno == logging.WARNING
+    retry_msgs = [r.getMessage() for r in caplog.records if "status=TPS_RETRY" in r.getMessage()]
+    assert "penalty_s=0.00" in retry_msgs[0]
+
+
+def test_latency_sleeps_unchanged_by_penalty(monkeypatch) -> None:
+    KisApiClient, no_acquire, sleeps = _patch_request_seams(monkeypatch)
+    _recording_penalize(monkeypatch, returned=0.3)
+    client = KisApiClient(app_key="k", app_secret="s")
+    client.token = "T"
+    monkeypatch.setattr(client.rate_limiter, "acquire", no_acquire)
+    session_get, _calls = _scripted_session([_TPS_REJECT] * 5)
+
+    asyncio.run(client._handle_request(session_get, "http://x", headers={"authorization": "Bearer T"}))
+
+    assert sleeps == [0.5, 1.0, 1.5, 2.0, 2.5]
+
+
+def test_penalty_reaches_real_shared_ledger(monkeypatch) -> None:
+    from src.api.kis.key_pool import kis_key_id
+    from src.api.kis.rate_limit import resolve_admission_dir
+
+    sleeps: list[float] = []
+
+    async def _record_sleep(seconds: float) -> None:
+        sleeps.append(seconds)
+
+    async def _no_acquire() -> None:
+        return None
+
+    monkeypatch.setattr(asyncio, "sleep", _record_sleep)
+    client = KisApiClient(app_key="k", app_secret="s")
+    client.token = "T"
+    monkeypatch.setattr(client.rate_limiter, "acquire", _no_acquire)
+    state_file = resolve_admission_dir() / f"tps_{kis_key_id('k')}.state"
+    session_get, _calls = _scripted_session([_TPS_REJECT, _OK])
+
+    before = time.time()
+    out = asyncio.run(client._handle_request(session_get, "http://x", headers={"authorization": "Bearer T"}))
+
+    assert out["rt_cd"] == "0"
+    assert float(state_file.read_text()) >= before + 0.29
+
