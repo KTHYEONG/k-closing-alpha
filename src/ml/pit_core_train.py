@@ -49,7 +49,13 @@ from src.ml.topk_ranker_research import (
     build_dual_pool,
     demean_label_by_date,
 )
-from src.strategy.contract import MIN_TOP_K, PRODUCTION_STRATEGY, StrategySpec, training_universe
+from src.strategy.contract import (
+    MIN_TOP_K,
+    PRODUCTION_STRATEGY,
+    StrategySpec,
+    UniverseSpec,
+    positive_training_universe,
+)
 from src.strategy.store import StrategyStoreError, require_production_store
 from src.utils.cli_logging import configure_cli_logging
 from src.utils.memory import release_free_memory
@@ -219,17 +225,20 @@ def build_core_training_frame(
     store: pd.DataFrame,
     raw_history: pd.DataFrame,
     spec: StrategySpec = PRODUCTION_STRATEGY,
+    train_spec: UniverseSpec | None = None,
     label_clip: float,
 ) -> pd.DataFrame:
     """Assemble the PIT-CORE training frame: EOD rows before the store, then labeled store rows.
 
-    EOD rows keep NaN x_* and h_* by design, matching the validated research view.
+    Defaults train_spec to positive_training_universe(spec.universe); EOD rows keep NaN x_* and h_*.
     """
     store_norm = _normalize_keys(store)
     store_start = pd.Timestamp(store_norm["date"].min()).normalize()
+    eff_train_spec = positive_training_universe(spec.universe) if train_spec is None else train_spec
 
+    # _sel_mask is discarded; matching select_spec satisfies assert_nested_universe_specs for wider chg bounds.
     pool, _sel_mask = build_dual_pool(
-        ph, market_dates, d_to_idx, train_spec=training_universe(spec.universe), select_spec=spec.universe
+        ph, market_dates, d_to_idx, train_spec=eff_train_spec, select_spec=eff_train_spec
     )
     release_free_memory()  # the pool's full-panel feature intermediates are gone
     pool = demean_label_by_date(attach_pit_net_label(pool, cost=spec.cost), label_clip=label_clip)

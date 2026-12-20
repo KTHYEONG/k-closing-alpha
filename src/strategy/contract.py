@@ -40,6 +40,7 @@ __all__ = [
     "MIN_ROUND_TRIP_TICKS",
     "MIN_TOP_K",
     "PA_COST",
+    "POS_TRAINING_CHG_MIN",
     "PRODUCTION_STRATEGY",
     "SCREENABLE_CLASS_COL",
     "CostSpec",
@@ -53,6 +54,7 @@ __all__ = [
     "detect_mixed_unit_rows",
     "mark_ceiling",
     "pit_round_trip_cost_bp",
+    "positive_training_universe",
     "round_trip_cost_bp",
     "select_universe",
     "statutory_bp_asof",
@@ -69,6 +71,8 @@ class ExecutionMode(StrEnum):
 MIN_ROUND_TRIP_TICKS: dict[ExecutionMode, float] = {ExecutionMode.AA: 2.0, ExecutionMode.PA: 1.0}
 
 CEILING_CHG_THRESHOLD: float = 0.29
+
+POS_TRAINING_CHG_MIN: float = 0.0
 
 # 비용인식 스크린의 1틱 비용 상한 (bp): 틱비용이 기대 엣지를 잠식하는 저가 종목을 막는 비용 가드
 MAX_TICK_COST_BP: float = 12.0
@@ -240,6 +244,20 @@ def training_universe(select: UniverseSpec) -> UniverseSpec:
         A UniverseSpec equal to select with max_tick_cost_bp=None.
     """
     return dataclasses.replace(select, max_tick_cost_bp=None)
+
+
+def positive_training_universe(select: UniverseSpec) -> UniverseSpec:
+    """Return the positive-return expanded training screen nested around a selection screen.
+
+    Keeps liquidity, ceiling, and security-class filters identical to select while widening
+    the return band to [POS_TRAINING_CHG_MIN, CEILING_CHG_THRESHOLD) and dropping the tick cap.
+    """
+    return dataclasses.replace(
+        select,
+        chg_min=POS_TRAINING_CHG_MIN,
+        chg_max=CEILING_CHG_THRESHOLD,
+        max_tick_cost_bp=None,
+    )
 
 
 def derive_chg_ratio(close: np.ndarray, prev_close: np.ndarray, *, limit: float = KRX_DAILY_LIMIT_RATIO) -> np.ndarray:
