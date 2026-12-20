@@ -513,12 +513,18 @@ def save_production_bundle(bundle: dict[str, Any], export_dir: str = TOPK_RANKER
     return path
 
 
-def score_topk_candidates(df: pd.DataFrame, bundle: dict[str, Any]) -> pd.DataFrame:
+def score_topk_candidates(
+    df: pd.DataFrame,
+    bundle: dict[str, Any],
+    *,
+    universe_spec: UniverseSpec = PRODUCTION_STRATEGY.universe,
+) -> pd.DataFrame:
     """Score every snapshot row with the production bundle models.
 
     Args:
         df: Live snapshot with the bundle's feature columns.
         bundle: Production bundle carrying return/quantile/calibrator models.
+        universe_spec: Expected selection screen for bundle screen-parity validation.
 
     Returns:
         Copy of df with pred, quantile and calibration score columns.
@@ -527,7 +533,7 @@ def score_topk_candidates(df: pd.DataFrame, bundle: dict[str, Any]) -> pd.DataFr
         ValueError: When feature_cols is empty or a declared feature column
             is missing from the snapshot.
     """
-    assert_bundle_screen_parity(bundle)
+    assert_bundle_screen_parity(bundle, spec=universe_spec)
     feature_cols = list(bundle.get("feature_cols", []))
     if not feature_cols:
         raise ValueError("bundle feature_cols is empty; refusing to select")

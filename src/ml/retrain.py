@@ -11,6 +11,7 @@ from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
+import numpy as np
 import pandas as pd
 
 from src import settings
@@ -63,6 +64,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--skip-promotion-gate", action="store_true", help="publish the retrained bundle without the weekly promotion gate (use only after manually certifying a feature-contract, strategy or screen change)")
     parser.add_argument("--train-ranker-bundle", action="store_true", help="train and persist the certified top-3 cost-aware production bundle (build_inline_bundle on the certification-regime population via train_production_bundle)")
     parser.add_argument("--train-core-bundle", action="store_true", help="trains the PIT-CORE bundle from the 15:20 row store")
+    parser.add_argument("--train-tier-bundles", action="store_true", help="train and publish capital-scale tier PIT-CORE bundles (M2_Mid200, M3_Large300)")
     parser.add_argument("--ranker-topk-research", action="store_true", help="train the ranker on the wide screen pool, select top-k from the cost-capped pool, and score it against the model-free cost-sort control on the post-reform regime")
     parser.add_argument("--ranker-train-start", default=None, help="widen the ranker training window to this YYYY-MM-DD start; augments training only and never moves the certification boundary (default: the certification regime start)")
     parser.add_argument("--exit-grid-revalidation", action="store_true", help="re-validate the take-profit+MOC next-day exit-timing lever grid (src/ml/exit_policy.py) under the certified ranker's own CPCV(8,2) OOF pipeline and real PIT cost, without touching run_topk_ranker_backtest itself")
@@ -118,6 +120,100 @@ def _timed_step(step: str) -> Iterator[None]:
             "[SYS] stage=retrain_step step=%s status=%s seconds=%.1f peak_rss_mb=%d",
             step, status, time.perf_counter() - started, _peak_rss_mb(),
         )
+
+
+def _load_pit_core_inputs() -> tuple[pd.DataFrame, np.ndarray, dict[pd.Timestamp, int], pd.DataFrame, pd.DataFrame]:
+    from src.ml.pit_core_features import CORE_HISTORY_COLUMNS
+    from src.ml.pit_core_train import extend_pit_store, pit_store_dir, read_pit_store
+    from src.ml.research.v3_engine import load_and_prepare_price_history
+    from src.ml.topk_history_features import HISTORY_LOOKBACK_CALENDAR_DAYS
+    from src.utils.memory import release_free_memory
+
+    with _timed_step("load_price_history"):
+        if not os.path.exists(settings.PRICE_HISTORY_PARQUET_PATH):
+            raise ValueError(f"price_history not found: {settings.PRICE_HISTORY_PARQUET_PATH}")
+        ph, market_dates, d_to_idx = load_and_prepare_price_history(settings.PRICE_HISTORY_PARQUET_PATH)
+    with _timed_step("extend_pit_store"):
+        last_day = pd.Timestamp(ph["date"].max()).normalize()
+        through = pd.Timestamp(market_dates[max(d_to_idx[last_day] - 1, 0)])
+        extend_pit_store(pit_store_dir(), through=through)
+    with _timed_step("read_pit_store"):
+        store = read_pit_store(pit_store_dir())
+    with _timed_step("read_raw_history"):
+        # Only store rows receive h_* features, so earlier history is dead weight in the 6 GB container.
+        history_start = pd.Timestamp(store["date"].min()) - pd.Timedelta(days=HISTORY_LOOKBACK_CALENDAR_DAYS)
+        raw_history = pd.read_parquet(
+            settings.PRICE_HISTORY_PARQUET_PATH, columns=list(CORE_HISTORY_COLUMNS), filters=[("date", ">=", history_start)]
+        )
+        release_free_memory()  # the filtered read leaves its full Arrow buffers in the pool
+    return ph, market_dates, d_to_idx, store, raw_history
+
+
+def _train_and_publish_tier_bundles(
+    ph: pd.DataFrame,
+    market_dates: np.ndarray,
+    d_to_idx: dict[pd.Timestamp, int],
+    *,
+    store: pd.DataFrame,
+    raw_history: pd.DataFrame,
+    export_dir: str,
+    attempted_at: pd.Timestamp,
+    fail_open: bool,
+) -> list[str]:
+    """Train and publish dedicated capital-scale tier bundles from the PIT row store."""
+    from src.ml.pit_core_train import build_core_training_frame, train_core_bundle
+    from src.ml.topk_contract import assert_bundle_screen_parity
+    from src.strategy.capital_tiers import (
+        CAPITAL_TIER_BUNDLES,
+        filter_pit_store_for_universe,
+        tier_bundle_dir,
+    )
+    from src.strategy.store import strategy_values
+    from src.utils.memory import release_free_memory
+
+    values = strategy_values()
+    published: list[str] = []
+    for bundle_spec in CAPITAL_TIER_BUNDLES:
+        try:
+            tier_store = filter_pit_store_for_universe(store, bundle_spec.strategy.universe)
+            tier_frame = build_core_training_frame(
+                ph,
+                market_dates,
+                d_to_idx,
+                store=tier_store,
+                raw_history=raw_history,
+                spec=bundle_spec.strategy,
+                label_clip=values.label_clip,
+            )
+            tier_bundle = train_core_bundle(
+                tier_frame,
+                spec=bundle_spec.strategy,
+                model_params=values.ranker_model_params,
+                seeds=values.ranker_seeds,
+            )
+            tier_bundle["trained_at"] = pd.Timestamp.now(tz="Asia/Seoul").isoformat(timespec="seconds")
+            tier_bundle[PIT_CERTIFICATION_BUNDLE_KEY] = pit_certification_metadata(
+                None, gate_mode="off", gate_status="UNGATED", gate_reasons=(),
+            )
+            assert_bundle_screen_parity(tier_bundle, spec=bundle_spec.strategy.universe)
+            _publish_bundle(
+                tier_bundle,
+                live_dir=str(tier_bundle_dir(export_dir, bundle_spec.bundle_id)),
+                verdict=None,
+                attempted_at=attempted_at,
+            )
+            published.append(bundle_spec.bundle_id)
+        except Exception as exc:
+            if not fail_open:
+                raise
+            logger.warning(
+                "[EVAL] stage=train_tier_bundle bundle_id=%s status=FAILED reason=%s",
+                bundle_spec.bundle_id,
+                exc,
+            )
+        finally:
+            release_free_memory()
+    return published
 
 
 def main(argv: list[str] | None = None) -> None:
@@ -216,37 +312,10 @@ def main(argv: list[str] | None = None) -> None:
         return
 
     if args.train_core_bundle:
-        from src.ml.pit_core_features import CORE_HISTORY_COLUMNS
-        from src.ml.pit_core_train import (
-            build_core_gate_eval_frame,
-            build_core_training_frame,
-            extend_pit_store,
-            pit_store_dir,
-            read_pit_store,
-            train_core_bundle,
-        )
-        from src.ml.research.v3_engine import load_and_prepare_price_history
-        from src.ml.topk_history_features import HISTORY_LOOKBACK_CALENDAR_DAYS
+        from src.ml.pit_core_train import build_core_gate_eval_frame, build_core_training_frame, train_core_bundle
         from src.strategy.store import strategy_values
-        from src.utils.memory import release_free_memory
 
-        with _timed_step("load_price_history"):
-            if not os.path.exists(settings.PRICE_HISTORY_PARQUET_PATH):
-                raise ValueError(f"price_history not found: {settings.PRICE_HISTORY_PARQUET_PATH}")
-            ph, market_dates, d_to_idx = load_and_prepare_price_history(settings.PRICE_HISTORY_PARQUET_PATH)
-        with _timed_step("extend_pit_store"):
-            last_day = pd.Timestamp(ph["date"].max()).normalize()
-            through = pd.Timestamp(market_dates[max(d_to_idx[last_day] - 1, 0)])
-            extend_pit_store(pit_store_dir(), through=through)
-        with _timed_step("read_pit_store"):
-            store = read_pit_store(pit_store_dir())
-        with _timed_step("read_raw_history"):
-            # Only store rows receive h_* features, so earlier history is dead weight in the 6 GB container.
-            history_start = pd.Timestamp(store["date"].min()) - pd.Timedelta(days=HISTORY_LOOKBACK_CALENDAR_DAYS)
-            raw_history = pd.read_parquet(
-                settings.PRICE_HISTORY_PARQUET_PATH, columns=list(CORE_HISTORY_COLUMNS), filters=[("date", ">=", history_start)]
-            )
-            release_free_memory()  # the filtered read leaves its full Arrow buffers in the pool
+        ph, market_dates, d_to_idx, store, raw_history = _load_pit_core_inputs()
         with _timed_step("build_core_training_frame"):
             values = strategy_values()
             frame = build_core_training_frame(
@@ -277,6 +346,33 @@ def main(argv: list[str] | None = None) -> None:
                 )
         with _timed_step("publish_bundle"):
             _publish_bundle(bundle, live_dir=live_dir, verdict=verdict, attempted_at=attempted_at)
+        with _timed_step("train_tier_bundles"):
+            _train_and_publish_tier_bundles(
+                ph,
+                market_dates,
+                d_to_idx,
+                store=store,
+                raw_history=raw_history,
+                export_dir=args.export_dir,
+                attempted_at=attempted_at,
+                fail_open=True,
+            )
+        return
+
+    if args.train_tier_bundles:
+        ph, market_dates, d_to_idx, store, raw_history = _load_pit_core_inputs()
+        attempted_at = pd.Timestamp.now(tz="Asia/Seoul")
+        with _timed_step("train_tier_bundles"):
+            _train_and_publish_tier_bundles(
+                ph,
+                market_dates,
+                d_to_idx,
+                store=store,
+                raw_history=raw_history,
+                export_dir=args.export_dir,
+                attempted_at=attempted_at,
+                fail_open=False,
+            )
         return
 
     if args.ranker_topk_research:
@@ -332,7 +428,7 @@ def main(argv: list[str] | None = None) -> None:
         )
         return
 
-    raise ValueError("no action flag given; choose one of --universe-research/--cost-aware-backtest/--train-ranker-bundle/--train-core-bundle/--ranker-topk-research/--exit-grid-revalidation/--pit-certification/--recon-certification")
+    raise ValueError("no action flag given; choose one of --universe-research/--cost-aware-backtest/--train-ranker-bundle/--train-core-bundle/--train-tier-bundles/--ranker-topk-research/--exit-grid-revalidation/--pit-certification/--recon-certification")
 
 
 if __name__ == "__main__":

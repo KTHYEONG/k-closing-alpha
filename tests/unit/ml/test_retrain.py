@@ -1380,6 +1380,7 @@ def test_train_core_bundle_branch_logs_every_step_in_order(tmp_path, monkeypatch
     assert steps == [
         "load_price_history", "extend_pit_store", "read_pit_store", "read_raw_history",
         "build_core_training_frame", "train_core_bundle", "promotion_gate", "publish_bundle",
+        "train_tier_bundles",
     ]
     assert saved == [str(tmp_path / "topk_ranker")]
     rows = [json.loads(line) for line in (tmp_path / "topk_ranker" / "retrain_registry.jsonl").read_text(encoding="utf-8").splitlines()]

@@ -2,7 +2,7 @@ import asyncio
 import functools
 import logging
 import subprocess
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import date, datetime
 from pathlib import Path
@@ -26,6 +26,13 @@ from src.data.io_utils import (
 from src.data.session_calendar import SessionDay, SessionKind, resolve_session_day, trading_session_gate
 from src.data.trading_calendar import DAY_HOLIDAY, DAY_WEEKEND, classify_day
 from src.ml.pit_core_features import PitCoreServingConfig
+from src.strategy.capital_tiers import (
+    CAPITAL_TIERS,
+    CapitalTierSpec,
+    persist_tier_decision,
+    select_tier_picks,
+    tier_bundle_dir,
+)
 from src.tools.run_outcome import (
     RUN_OUTCOME_DEGRADED,
     RUN_OUTCOME_NO_DECISION,
@@ -492,6 +499,16 @@ def run_topk_ranker_sleeve(
             if input_available_at is not None:
                 pool["input_available_at"] = input_available_at
             on_rank_pool(pool)
+        try:
+            _run_tier_predictions(
+                decision_date,
+                features_df,
+                wide=wide,
+                price_history=price_history,
+                inference_started_at=inference_started_at,
+            )
+        except Exception as exc:
+            logger.warning("[ALGO] stage=tier_predict status=ERROR reason=%s: %s", type(exc).__name__, exc)
         return picks
     except (FileNotFoundError, ValueError) as exc:
         logger.warning(
@@ -503,6 +520,107 @@ def run_topk_ranker_sleeve(
         if on_failure is not None:
             on_failure(exc)
         return pd.DataFrame()
+
+
+def _run_tier_predictions(
+    decision_date: pd.Timestamp,
+    features_df: pd.DataFrame,
+    *,
+    wide: pd.DataFrame,
+    price_history: pd.DataFrame | None,
+    inference_started_at: datetime,
+    export_dir: str | Path | None = None,
+    tiers: Sequence[CapitalTierSpec] = CAPITAL_TIERS,
+) -> dict[str, int]:
+    from src.ml.topk_contract import TOPK_RANKER_BUNDLE_DIR
+
+    eff_export_dir = Path(TOPK_RANKER_BUNDLE_DIR).parent if export_dir is None else Path(export_dir)
+    loaded_bundles: dict[str, dict[str, Any] | None] = {}
+    bundle_dirs: dict[str, Path] = {}
+    for tier in tiers:
+        if tier.bundle_id in loaded_bundles:
+            continue
+        b_dir = tier_bundle_dir(eff_export_dir, tier.bundle_id)
+        bundle_dirs[tier.bundle_id] = b_dir
+        try:
+            loaded_bundles[tier.bundle_id] = load_model_bundle(import_dir=str(b_dir))
+        except FileNotFoundError:
+            logger.warning("[ALGO] stage=tier_predict bundle_id=%s status=BUNDLE_MISSING", tier.bundle_id)
+            loaded_bundles[tier.bundle_id] = None
+        except Exception as exc:
+            logger.warning(
+                "[ALGO] stage=tier_predict bundle_id=%s status=BUNDLE_LOAD_ERROR reason=%s: %s",
+                tier.bundle_id,
+                type(exc).__name__,
+                exc,
+            )
+            loaded_bundles[tier.bundle_id] = None
+
+    name_map = (
+        dict(wide[["종목코드", "종목명"]].itertuples(index=False, name=None))
+        if {"종목코드", "종목명"}.issubset(wide.columns)
+        else {}
+    )
+    capture_run_id = (
+        str(wide["capture_run_id"].iloc[0])
+        if "capture_run_id" in wide.columns and not wide.empty
+        else None
+    )
+    cohort_id = (
+        str(wide["cohort_id"].iloc[0])
+        if "cohort_id" in wide.columns and not wide.empty
+        else None
+    )
+    input_available_at = (
+        pd.to_datetime(wide["feature_available_timestamp"]).max()
+        if "feature_available_timestamp" in wide.columns
+        else None
+    )
+
+    results: dict[str, int] = {}
+    for tier in tiers:
+        tier_bundle = loaded_bundles.get(tier.bundle_id)
+        if tier_bundle is None:
+            continue
+        try:
+            tier_picks = select_tier_picks(
+                features_df,
+                tier_bundle,
+                tier,
+                price_history=price_history,
+                decision_date=decision_date,
+            )
+            if not tier_picks.empty:
+                tier_picks["name"] = tier_picks["symbol"].map(name_map)
+                tier_picks["model_version"] = bundle_model_version(tier_bundle)
+                if capture_run_id is not None:
+                    tier_picks["capture_run_id"] = capture_run_id
+                if cohort_id is not None:
+                    tier_picks["cohort_id"] = cohort_id
+                tier_picks["inference_started_at"] = inference_started_at
+                if input_available_at is not None:
+                    tier_picks["input_available_at"] = input_available_at
+            n_persisted = persist_tier_decision(
+                decision_date,
+                tier.tier_id,
+                tier_picks,
+                bundle_dir=str(bundle_dirs[tier.bundle_id]),
+            )
+            results[tier.tier_id] = n_persisted
+            logger.info(
+                "[ALGO] stage=tier_predict tier_id=%s date=%s n_picks=%d",
+                tier.tier_id,
+                pd.Timestamp(decision_date).date(),
+                len(tier_picks),
+            )
+        except Exception as exc:
+            logger.warning(
+                "[ALGO] stage=tier_predict tier_id=%s status=ERROR reason=%s: %s",
+                tier.tier_id,
+                type(exc).__name__,
+                exc,
+            )
+    return results
 
 
 def persist_topk_decision(decision_date: pd.Timestamp, sleeve_df: pd.DataFrame) -> int:
