@@ -54,7 +54,7 @@ from src.strategy.contract import (
     PRODUCTION_STRATEGY,
     StrategySpec,
     UniverseSpec,
-    positive_training_universe,
+    training_universe,
 )
 from src.strategy.store import StrategyStoreError, require_production_store
 from src.utils.cli_logging import configure_cli_logging
@@ -230,11 +230,12 @@ def build_core_training_frame(
 ) -> pd.DataFrame:
     """Assemble the PIT-CORE training frame: EOD rows before the store, then labeled store rows.
 
-    Defaults train_spec to positive_training_universe(spec.universe); EOD rows keep NaN x_* and h_*.
+    Defaults train_spec to training_universe(spec.universe) so pre-store EOD rows do not dilute
+    the 15:20 PIT store's intraday path features; EOD rows keep NaN x_* and h_*.
     """
     store_norm = _normalize_keys(store)
     store_start = pd.Timestamp(store_norm["date"].min()).normalize()
-    eff_train_spec = positive_training_universe(spec.universe) if train_spec is None else train_spec
+    eff_train_spec = training_universe(spec.universe) if train_spec is None else train_spec
 
     # _sel_mask is discarded; matching select_spec satisfies assert_nested_universe_specs for wider chg bounds.
     pool, _sel_mask = build_dual_pool(

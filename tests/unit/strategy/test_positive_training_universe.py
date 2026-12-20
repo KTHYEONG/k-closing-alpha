@@ -66,7 +66,7 @@ def test_positive_training_universe_strictly_nests_production_select() -> None:
     assert pos_mask[(chgs >= 0.0) & (chgs < CEILING_CHG_THRESHOLD)].all()
 
 
-def test_build_core_training_frame_uses_positive_pool_by_default() -> None:
+def test_build_core_training_frame_uses_training_universe_by_default() -> None:
     dates = pd.bdate_range("2023-02-01", periods=45)
     targets = {
         "000001": 0.01,
@@ -127,16 +127,16 @@ def test_build_core_training_frame_uses_positive_pool_by_default() -> None:
         ph, market_dates, d_to_idx, store=store, raw_history=raw_history, label_clip=0.2
     )
     eod_symbols = set(frame.loc[frame["tier"] == "eod", "symbol"])
-    assert eod_symbols == {"000001", "000002", "000003"}
+    assert eod_symbols == {"000002"}
 
-    legacy_frame = core.build_core_training_frame(
+    pos_frame = core.build_core_training_frame(
         ph,
         market_dates,
         d_to_idx,
         store=store,
         raw_history=raw_history,
-        train_spec=training_universe(PRODUCTION_STRATEGY.universe),
+        train_spec=positive_training_universe(PRODUCTION_STRATEGY.universe),
         label_clip=0.2,
     )
-    legacy_eod_symbols = set(legacy_frame.loc[legacy_frame["tier"] == "eod", "symbol"])
-    assert legacy_eod_symbols == {"000002"}
+    pos_eod_symbols = set(pos_frame.loc[pos_frame["tier"] == "eod", "symbol"])
+    assert pos_eod_symbols == {"000001", "000002", "000003"}
