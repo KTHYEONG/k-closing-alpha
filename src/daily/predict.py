@@ -369,6 +369,7 @@ def run_topk_ranker_sleeve(
             select_topk_equal_weight,
         )
         from src.serving.realtime.features import attach_pit_core_features, build_topk_ranker_features
+        from src.strategy.regime_sizing import ExecutionRoute, apply_regime_sizing_and_routing
         from src.strategy.store import require_production_store
 
         require_production_store()
@@ -439,6 +440,16 @@ def run_topk_ranker_sleeve(
         if "top_k" not in bundle:
             raise ValueError("bundle is missing the certified top_k")
         picks = select_topk_equal_weight(features_df, bundle, top_k=int(bundle["top_k"]))
+        picks = apply_regime_sizing_and_routing(picks, price_history=price_history, decision_date=decision_date)
+        if not picks.empty:
+            logger.info(
+                "[PORTFOLIO] stage=regime_sizing date=%s status=%s exposure=%.2f mean_gross_bp=%.2f n_routes_1519=%d",
+                pd.Timestamp(decision_date).date(),
+                picks["regime_status"].iloc[0],
+                float(picks["regime_exposure"].iloc[0]),
+                float(picks["regime_on_gross_bp"].iloc[0]),
+                int((picks["execution_route"] == ExecutionRoute.CONTINUOUS_1519.value).sum()),
+            )
         if on_gate_stats is not None and gate_counts is not None:
             requested, accepted, excluded_admitted, masked_admitted = gate_counts
             on_gate_stats(
