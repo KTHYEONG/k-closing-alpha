@@ -12,7 +12,7 @@ import asyncio
 import functools
 import logging
 import math
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 from enum import StrEnum
@@ -59,6 +59,7 @@ from src.execution.paper_broker import (
     refresh_trade_ledgers,
     side_fee_krw,
 )
+from src.strategy.capital_tiers import CAPITAL_TIERS, CapitalTierSpec, load_tier_decision, tier_paper_dir
 from src.strategy.regime_sizing import DEFAULT_REGIME_SIZING_SPEC, ExecutionRoute
 from src.tools.run_outcome import RUN_OUTCOME_DEGRADED, RUN_OUTCOME_NO_DECISION, RUN_OUTCOME_SKIPPED, record_run_outcome
 from src.utils.cli_logging import configure_cli_logging
@@ -238,14 +239,20 @@ def build_entry_orders(
     placed_at: pd.Timestamp,
     *,
     cash_buffer_ratio: float = 0.0,
+    max_notional_per_order_krw: int | None = None,
 ) -> list[PaperOrder]:
     """실주문 경로와 같은 size_entry_orders 규칙으로 지정가 진입 주문을 만든다. 0주 종목은 제외한다."""
     if not picks:
         return []
+    eff_cap = (
+        settings.ORDER_MAX_NOTIONAL_PER_ORDER_KRW
+        if max_notional_per_order_krw is None
+        else int(max_notional_per_order_krw)
+    )
     quantities = size_entry_orders(
         picks,
         seed_capital,
-        settings.ORDER_MAX_NOTIONAL_PER_ORDER_KRW,
+        eff_cap,
         cash_buffer_ratio=cash_buffer_ratio,
     )
     orders: list[PaperOrder] = []
@@ -518,6 +525,9 @@ async def _run_entry(
     trading_day_fn: Callable[[str], Awaitable[bool]] | None,
     record_fn: Callable[..., Any] | None,
     session_day_fn: Callable[[date], SessionDay] | None,
+    seed_capital: int | None = None,
+    load_picks_fn: Callable[[pd.Timestamp], pd.DataFrame] | None = None,
+    max_notional_per_order_krw: int | None = None,
 ) -> int:
     """Book the entry of decision_date's persisted top-k picks at the confirmed closing auction.
 
@@ -532,6 +542,8 @@ async def _run_entry(
         TimeoutError: The ledger lock was not acquired.
         RuntimeError: The default trading-day oracle fails.
     """
+    eff_seed_capital = settings.PAPER_SEED_CAPITAL if seed_capital is None else int(seed_capital)
+    eff_load_picks = load_topk_decision if load_picks_fn is None else load_picks_fn
     # kca-paper-entry는 kca-finalize-close의 ExecStopPost 체인과 독립 백스톱
     # 타이머(15:34 KST) 양쪽에서 매일 트리거된다. 이미 오늘자 entry를 기록한
     # 뒤 재실행되면 cash가 첫 실행분만큼 줄어든 상태로 재사이징해 포지션이
@@ -549,7 +561,7 @@ async def _run_entry(
     if state is WindowState.EXPIRED:
         logger.info("[DATA] stage=paper_entry status=SKIP reason=entry_window_expired date=%s", date_str)
         if record_fn is not None:
-            expired_picks = load_topk_decision(decision_date)
+            expired_picks = eff_load_picks(decision_date)
             if not expired_picks.empty:
                 recorded = ledger.load("orders")
                 if not _entry_already_recorded(recorded, date_str):
@@ -577,7 +589,7 @@ async def _run_entry(
         if _entry_already_recorded(existing_orders, date_str):
             logger.info("[DATA] stage=paper_entry status=SKIP reason=already_recorded date=%s", date_str)
             return 0
-        picks = load_topk_decision(decision_date)
+        picks = eff_load_picks(decision_date)
         if picks.empty:
             if trading_day_fn is None:
                 async with aiohttp.ClientSession() as entry_session:
@@ -625,7 +637,7 @@ async def _run_entry(
         if session_day.kind in (SessionKind.SHIFTED, SessionKind.UNKNOWN):
             missed_auction = True
         placed_at = _placed_at(date_str, PAPER_ENTRY_HHMMSS)
-        cash = int(build_nav_snapshot(ledger.load_effective_fills(), settings.PAPER_SEED_CAPITAL, date_str).iloc[0]["cash"])
+        cash = int(build_nav_snapshot(ledger.load_effective_fills(), eff_seed_capital, date_str).iloc[0]["cash"])
         capital = max(0, cash)
         cash_buffer_ratio = DEFAULT_REGIME_SIZING_SPEC.cash_buffer_ratio
         if missed_auction:
@@ -635,6 +647,7 @@ async def _run_entry(
                 seed_capital=capital,
                 placed_at=placed_at,
                 cash_buffer_ratio=cash_buffer_ratio,
+                max_notional_per_order_krw=max_notional_per_order_krw,
             )
             missed_rows: list[dict[str, Any]] = [
                 order_record(o, ORDER_STATUS_MISSED_AUCTION) for o in missed_orders
@@ -664,6 +677,7 @@ async def _run_entry(
             seed_capital=capital,
             placed_at=placed_at,
             cash_buffer_ratio=cash_buffer_ratio,
+            max_notional_per_order_krw=max_notional_per_order_krw,
         )
         order_rows: list[dict[str, Any]] = []
         order_symbols = {o.symbol for o in orders}
@@ -738,7 +752,7 @@ async def _run_entry(
             ledger.record(order_rows, kind="orders")
         refresh_trade_ledgers(
             ledger,
-            settings.PAPER_SEED_CAPITAL,
+            eff_seed_capital,
             date_str,
             marks=load_open_lot_marks(ledger.load_open_positions(), date_str),
         )
@@ -757,6 +771,7 @@ async def _run_exit(
     trading_day_fn: Callable[[str], Awaitable[bool]] | None,
     record_fn: Callable[..., Any] | None,
     session_day_fn: Callable[[date], SessionDay] | None,
+    seed_capital: int | None = None,
 ) -> int:
     """Exit every open lot at decision_date's KRX open auction, attested to that session.
 
@@ -936,7 +951,7 @@ async def _run_exit(
                 )
             refresh_trade_ledgers(
                 ledger,
-                settings.PAPER_SEED_CAPITAL,
+                settings.PAPER_SEED_CAPITAL if seed_capital is None else int(seed_capital),
                 date_str,
                 marks=load_open_lot_marks(ledger.load_open_positions(), date_str),
             )
@@ -956,6 +971,10 @@ async def run_paper_session(
     trading_day_fn: Callable[[str], Awaitable[bool]] | None = None,
     record_fn: Callable[..., Any] | None = None,
     session_day_fn: Callable[[date], SessionDay] | None = None,
+    *,
+    seed_capital: int | None = None,
+    load_picks_fn: Callable[[pd.Timestamp], pd.DataFrame] | None = None,
+    max_notional_per_order_krw: int | None = None,
 ) -> int:
     """페이퍼 세션을 실행하고 체결 건수를 반환한다. 체결은 원장에 즉시 flush한다. 청산은 미청산 포지션을 D+1 KRX 시가단일가로 시장가 청산한다.
 
@@ -980,8 +999,176 @@ async def run_paper_session(
     sleep_fn = sleep_fn or asyncio.sleep
     now = _read_clock(now_fn)
     if phase == "entry":
-        return await _run_entry(decision_date, date_str, now, ledger=ledger, trading_day_fn=trading_day_fn, record_fn=record_fn, session_day_fn=session_day_fn)
-    return await _run_exit(decision_date, date_str, now, ledger=ledger, quote_fn=quote_fn, session=session, now_fn=now_fn, sleep_fn=sleep_fn, trading_day_fn=trading_day_fn, record_fn=record_fn, session_day_fn=session_day_fn)
+        return await _run_entry(
+            decision_date,
+            date_str,
+            now,
+            ledger=ledger,
+            trading_day_fn=trading_day_fn,
+            record_fn=record_fn,
+            session_day_fn=session_day_fn,
+            seed_capital=seed_capital,
+            load_picks_fn=load_picks_fn,
+            max_notional_per_order_krw=max_notional_per_order_krw,
+        )
+    return await _run_exit(
+        decision_date,
+        date_str,
+        now,
+        ledger=ledger,
+        quote_fn=quote_fn,
+        session=session,
+        now_fn=now_fn,
+        sleep_fn=sleep_fn,
+        trading_day_fn=trading_day_fn,
+        record_fn=record_fn,
+        session_day_fn=session_day_fn,
+        seed_capital=seed_capital,
+    )
+
+
+def _has_any_open_positions(tiers: Sequence[CapitalTierSpec]) -> bool:
+    for tier in tiers:
+        try:
+            if len(PaperLedger(tier_paper_dir(tier.tier_id)).load_open_positions()) > 0:
+                return True
+        except Exception:
+            continue
+    return False
+
+
+def _cached_trading_day_wrapper(
+    trading_day_fn: Callable[[str], Awaitable[bool]],
+) -> Callable[[str], Awaitable[bool]]:
+    cache: dict[str, bool] = {}
+
+    async def _wrapped(day: str) -> bool:
+        if day not in cache:
+            cache[day] = await trading_day_fn(day)
+        return cache[day]
+
+    return _wrapped
+
+
+def _cached_exit_quote_wrapper(
+    quote_fn: Callable[[str], Awaitable[DatedOpenQuote]],
+    date_str: str,
+) -> Callable[[str], Awaitable[DatedOpenQuote]]:
+    cache: dict[str, DatedOpenQuote] = {}
+
+    async def _wrapped(code: str) -> DatedOpenQuote:
+        cached = cache.get(code)
+        if cached is not None:
+            return cached
+        quote = await quote_fn(code)
+        if quote.open_price > 0 and quote.business_date == date_str:
+            cache[code] = quote
+        return quote
+
+    return _wrapped
+
+
+async def run_tier_paper_sessions(
+    decision_date: pd.Timestamp,
+    phase: str,
+    *,
+    tiers: Sequence[CapitalTierSpec] = CAPITAL_TIERS,
+    quote_fn: Callable[[str], Awaitable[DatedOpenQuote]] | None = None,
+    session: aiohttp.ClientSession | None = None,
+    now_fn: Callable[[], pd.Timestamp] | None = None,
+    sleep_fn: Callable[[float], Awaitable[None]] | None = None,
+    trading_day_fn: Callable[[str], Awaitable[bool]] | None = None,
+    session_day_fn: Callable[[date], SessionDay] | None = None,
+) -> dict[str, int]:
+    """Run ``run_paper_session`` for each tier against its isolated ledger with shared exit quote caching."""
+    if phase not in ("entry", "exit"):
+        raise ValueError(f"unknown phase {phase!r}")
+    date_str = decision_date.strftime("%Y-%m-%d")
+    results: dict[str, int] = {}
+    owned_session: aiohttp.ClientSession | None = None
+    try:
+        effective_session = session
+        cached_quote_fn = quote_fn
+        if phase == "exit":
+            base_quote_fn = quote_fn
+            base_trading_day_fn = trading_day_fn
+            if base_quote_fn is None or base_trading_day_fn is None:
+                if _has_any_open_positions(tiers):
+                    if effective_session is None:  # pragma: no cover - live KIS boundary
+                        owned_session = aiohttp.ClientSession()
+                        effective_session = owned_session
+                    client = KisApiClient(**kis_data_client_kwargs())
+                    if base_quote_fn is None:
+
+                        async def _default_exit_quote(code: str) -> DatedOpenQuote:
+                            return await fetch_krx_dated_open_quote(client, effective_session, code, date_str)
+
+                        base_quote_fn = _default_exit_quote
+                    if base_trading_day_fn is None:
+
+                        async def _default_exit_trading_day(day: str) -> bool:
+                            return await is_kis_trading_day(client, effective_session, day)
+
+                        base_trading_day_fn = _default_exit_trading_day
+                else:
+                    if base_quote_fn is None:
+
+                        async def _unused_quote(code: str) -> DatedOpenQuote:  # pragma: no cover
+                            raise RuntimeError(f"unexpected quote request without open positions: {code}")
+
+                        base_quote_fn = _unused_quote
+                    if base_trading_day_fn is None:
+
+                        async def _unused_trading_day(day: str) -> bool:  # pragma: no cover
+                            raise RuntimeError(f"unexpected trading_day request without open positions: {day}")
+
+                        base_trading_day_fn = _unused_trading_day
+            cached_quote_fn = _cached_exit_quote_wrapper(base_quote_fn, date_str)
+            cached_trading_day_fn = _cached_trading_day_wrapper(base_trading_day_fn)
+        else:
+            if trading_day_fn is None:
+
+                async def _default_entry_trading_day(day: str) -> bool:
+                    async with aiohttp.ClientSession() as entry_session:
+                        entry_client = KisApiClient(**kis_data_client_kwargs())
+                        return await is_kis_trading_day(entry_client, entry_session, day)
+
+                cached_trading_day_fn = _cached_trading_day_wrapper(_default_entry_trading_day)
+            else:
+                cached_trading_day_fn = _cached_trading_day_wrapper(trading_day_fn)
+
+        for tier in tiers:
+            try:
+                tier_ledger = PaperLedger(tier_paper_dir(tier.tier_id))
+                n_fills = await run_paper_session(
+                    decision_date,
+                    phase=phase,
+                    ledger=tier_ledger,
+                    quote_fn=cached_quote_fn,
+                    session=effective_session,
+                    now_fn=now_fn,
+                    sleep_fn=sleep_fn,
+                    trading_day_fn=cached_trading_day_fn,
+                    record_fn=None,
+                    session_day_fn=session_day_fn,
+                    seed_capital=tier.seed_capital_krw,
+                    load_picks_fn=functools.partial(load_tier_decision, tier_id=tier.tier_id),
+                    max_notional_per_order_krw=tier.max_notional_per_order_krw,
+                )
+                results[tier.tier_id] = n_fills
+            except Exception as exc:
+                logger.exception(
+                    "[EXEC] stage=tier_paper_%s tier_id=%s status=ERROR reason=%s: %s",
+                    phase,
+                    tier.tier_id,
+                    type(exc).__name__,
+                    exc,
+                )
+                results[tier.tier_id] = 0
+        return results
+    finally:
+        if owned_session is not None:
+            await owned_session.close()  # pragma: no cover - live KIS boundary
 
 
 def main() -> None:  # pragma: no cover - CLI entry; logic covered via run_paper_session scenarios
@@ -1001,6 +1188,15 @@ def main() -> None:  # pragma: no cover - CLI entry; logic covered via run_paper
             decision_date, phase=args.phase, record_fn=functools.partial(record_run_outcome, f"paper_{args.phase}")
         )
     )
+    try:
+        asyncio.run(run_tier_paper_sessions(decision_date, phase=args.phase))
+    except Exception as exc:
+        logger.exception(
+            "[EXEC] stage=tier_paper_%s status=ERROR reason=%s: %s",
+            args.phase,
+            type(exc).__name__,
+            exc,
+        )
 
 
 if __name__ == "__main__":  # pragma: no cover - CLI entry point
