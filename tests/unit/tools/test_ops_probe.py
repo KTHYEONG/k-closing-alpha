@@ -137,3 +137,13 @@ def test_prune_time_matches_timer_unit() -> None:
     assert match is not None
     assert assign.value.value == match.group(1)
     assert '"backup-prune", D, "21:00:00"' not in PROBE.read_text(encoding="utf-8")
+
+
+def test_a03_recovered_unit_does_not_warn() -> None:
+    # 2026-12-21 M: kca-retrain failed 12-20 17:40, rerun succeeded 17:43, yet A03 WARNed on the stale journal line.
+    tree = ast.parse(PROBE.read_text(encoding="utf-8"))
+    a_alerts = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "a_alerts")
+    body = ast.unparse(a_alerts)
+    assert "'Result', '--value'" in body
+    assert "lv(bool(unalerted), bool(open_failed))" in body
+    assert "recovered=recovered or '-'" in body

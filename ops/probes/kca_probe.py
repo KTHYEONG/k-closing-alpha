@@ -427,7 +427,10 @@ def a_alerts(since):
         failed = sorted({m for l in jr("kca-*", since, pat=r"Failed with result") for m in re.findall(r"(kca-[a-z0-9-]+\.service)", l)})
         alerts = " ".join(jr("kca-alert@*", since, pat=r"Finished|Failed"))
         unalerted = [u for u in failed if u not in alerts]
-        out("A03", lv(bool(unalerted), bool(failed)), failed_units=failed or "-", unalerted=unalerted or "-")
+        # A unit whose latest run succeeded (rerun after the failure) is recovered: still needs its alert, no longer a WARN.
+        recovered = [u for u in failed if sh(["systemctl", "--user", "show", u, "-p", "Result", "--value"]).strip() == "success"]
+        open_failed = [u for u in failed if u not in recovered]
+        out("A03", lv(bool(unalerted), bool(open_failed)), failed_units=open_failed or "-", recovered=recovered or "-", unalerted=unalerted or "-")
 def c_complete(d):
     @check("C11")
     def _():
