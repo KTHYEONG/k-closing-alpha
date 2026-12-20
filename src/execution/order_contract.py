@@ -178,6 +178,7 @@ class EntryPick:
     pred: float
     decision_price: int
     limit_price: int
+    execution_route: str = "AUCTION_1530"
 
 
 def entry_intent_id(trading_date: str, symbol: str) -> str:
@@ -253,13 +254,19 @@ def entry_limit_price(decision_price: int, buffer_bp: float, upper_limit_price: 
 
 
 def size_entry_orders(
-    picks: Sequence[EntryPick], capital_krw: int, max_notional_per_order_krw: int
+    picks: Sequence[EntryPick],
+    capital_krw: int,
+    max_notional_per_order_krw: int,
+    *,
+    cash_buffer_ratio: float = 0.0,
 ) -> dict[str, int]:
-    """Return symbol -> integer buy quantity bounded by allocation, cap and cash."""
+    """Return symbol -> integer buy quantity bounded by allocation, cap, and buffered cash."""
     if type(capital_krw) is not int or capital_krw < 0:
         raise ValueError(f"capital_krw must be non-negative, got {capital_krw}")
     if type(max_notional_per_order_krw) is not int or max_notional_per_order_krw <= 0:
         raise ValueError("max_notional_per_order_krw must be positive")
+    if not math.isfinite(cash_buffer_ratio) or not (0.0 <= cash_buffer_ratio < 1.0):
+        raise ValueError(f"cash_buffer_ratio must be in [0, 1), got {cash_buffer_ratio}")
     seen: set[str] = set()
     for pick in picks:
         if pick.symbol in seen:
@@ -275,11 +282,15 @@ def size_entry_orders(
             return (1, 0.0, pick.symbol)
         return (0, -float(pick.pred), pick.symbol)
 
+    effective_capital = math.floor(Decimal(capital_krw) * (Decimal("1") - Decimal(str(cash_buffer_ratio))))
     ordered = sorted(picks, key=_rank_key)
     result: dict[str, int] = {}
-    remaining = int(capital_krw)
+    remaining = int(effective_capital)
     for pick in ordered:
-        budget = min(math.floor(Decimal(capital_krw) * Decimal(str(pick.allocation))), max_notional_per_order_krw)
+        budget = min(
+            math.floor(Decimal(effective_capital) * Decimal(str(pick.allocation))),
+            max_notional_per_order_krw,
+        )
         hi = budget // int(pick.limit_price)
         lo = 0
         while lo < hi:

@@ -11,6 +11,7 @@ import argparse
 import asyncio
 import functools
 import logging
+import math
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
@@ -51,12 +52,14 @@ from src.execution.paper_broker import (
     PaperLedger,
     PaperOrder,
     build_auction_fill,
+    build_continuous_1519_fill,
     build_nav_snapshot,
     build_open_auction_fill,
     order_record,
     refresh_trade_ledgers,
     side_fee_krw,
 )
+from src.strategy.regime_sizing import DEFAULT_REGIME_SIZING_SPEC, ExecutionRoute
 from src.tools.run_outcome import RUN_OUTCOME_DEGRADED, RUN_OUTCOME_NO_DECISION, RUN_OUTCOME_SKIPPED, record_run_outcome
 from src.utils.cli_logging import configure_cli_logging
 from src.utils.numeric import safe_float
@@ -187,6 +190,9 @@ def _entry_picks(picks: pd.DataFrame) -> list[EntryPick]:
     """
     entry_picks: list[EntryPick] = []
     for _, row in picks.iterrows():
+        allocation = safe_float(row.get("allocation", 0.0), 0.0)
+        if not math.isfinite(allocation) or allocation <= 0.0:
+            continue
         raw_close = row.get("close", float("nan"))
         try:
             decision_price = int(raw_close) if pd.notna(raw_close) else 0
@@ -205,26 +211,43 @@ def _entry_picks(picks: pd.DataFrame) -> list[EntryPick]:
             pred = float(row.get("pred", float("nan")))
         except (TypeError, ValueError):
             pred = float("nan")
+        raw_route = row.get("execution_route", ExecutionRoute.AUCTION_1530.value)
+        execution_route = (
+            str(raw_route)
+            if raw_route is not None and pd.notna(raw_route) and str(raw_route) != ""
+            else ExecutionRoute.AUCTION_1530.value
+        )
         # 상한가 캡 없음: 단일가 종가는 상한가를 넘지 못해 체결 판정이 같고, 상한 근처 종목만 실주문보다 수량이 작다
         entry_picks.append(
             EntryPick(
                 symbol=symbol,
-                allocation=float(row["allocation"]),
+                allocation=allocation,
                 pred=pred,
                 decision_price=decision_price,
                 limit_price=limit_price,
+                execution_route=execution_route,
             )
         )
     return entry_picks
 
 
 def build_entry_orders(
-    picks: list[EntryPick], decision_date: str, seed_capital: int, placed_at: pd.Timestamp
+    picks: list[EntryPick],
+    decision_date: str,
+    seed_capital: int,
+    placed_at: pd.Timestamp,
+    *,
+    cash_buffer_ratio: float = 0.0,
 ) -> list[PaperOrder]:
     """실주문 경로와 같은 size_entry_orders 규칙으로 지정가 진입 주문을 만든다. 0주 종목은 제외한다."""
     if not picks:
         return []
-    quantities = size_entry_orders(picks, seed_capital, settings.ORDER_MAX_NOTIONAL_PER_ORDER_KRW)
+    quantities = size_entry_orders(
+        picks,
+        seed_capital,
+        settings.ORDER_MAX_NOTIONAL_PER_ORDER_KRW,
+        cash_buffer_ratio=cash_buffer_ratio,
+    )
     orders: list[PaperOrder] = []
     for pick in picks:
         qty = quantities[pick.symbol]
@@ -574,9 +597,17 @@ async def _run_entry(
                 return 0
             ledger.record_no_decision(date_str, reason="no_persisted_decision")
             return 0
+        if "allocation" in picks.columns:
+            allocations = pd.to_numeric(picks["allocation"], errors="coerce").fillna(0.0)
+            if bool((allocations <= 0.0).all()):
+                ledger.record_no_decision(date_str, reason="regime_gate_closed")
+                if record_fn is not None:
+                    record_fn(RUN_OUTCOME_NO_DECISION, run_date=date_str, reason="regime_gate_closed")
+                return 0
         snap = fetch_archive_snapshot(date_str)
         entry_picks = _entry_picks(picks)
         limit_by_symbol = {pick.symbol: pick.limit_price for pick in entry_picks}
+        route_by_symbol = {pick.symbol: pick.execution_route for pick in entry_picks}
         auction_close = _placed_at(date_str, DECISION_WINDOW_END_HHMMSS)
         missed_auction = False
         if "decided_at" in picks.columns:
@@ -595,9 +626,16 @@ async def _run_entry(
             missed_auction = True
         placed_at = _placed_at(date_str, PAPER_ENTRY_HHMMSS)
         cash = int(build_nav_snapshot(ledger.load_effective_fills(), settings.PAPER_SEED_CAPITAL, date_str).iloc[0]["cash"])
-        capital = min(settings.PAPER_SEED_CAPITAL, cash)
+        capital = max(0, cash)
+        cash_buffer_ratio = DEFAULT_REGIME_SIZING_SPEC.cash_buffer_ratio
         if missed_auction:
-            missed_orders = build_entry_orders(entry_picks, date_str, seed_capital=capital, placed_at=placed_at)
+            missed_orders = build_entry_orders(
+                entry_picks,
+                date_str,
+                seed_capital=capital,
+                placed_at=placed_at,
+                cash_buffer_ratio=cash_buffer_ratio,
+            )
             missed_rows: list[dict[str, Any]] = [
                 order_record(o, ORDER_STATUS_MISSED_AUCTION) for o in missed_orders
             ]
@@ -620,7 +658,13 @@ async def _run_entry(
                     reason=session_gate or "decided_after_auction_close",
                 )
             return 0
-        orders = build_entry_orders(entry_picks, date_str, seed_capital=capital, placed_at=placed_at)
+        orders = build_entry_orders(
+            entry_picks,
+            date_str,
+            seed_capital=capital,
+            placed_at=placed_at,
+            cash_buffer_ratio=cash_buffer_ratio,
+        )
         order_rows: list[dict[str, Any]] = []
         order_symbols = {o.symbol for o in orders}
         for _, pick_row in picks.iterrows():
@@ -657,7 +701,10 @@ async def _run_entry(
                 logger.warning("[DATA] stage=paper_entry symbol=%s status=NO_SNAPSHOT_ROW", order.symbol)
                 order_rows.append(order_record(order, ORDER_STATUS_NO_SNAPSHOT_ROW))
                 continue
-            fill = build_auction_fill(order, row)
+            if route_by_symbol.get(order.symbol) == ExecutionRoute.CONTINUOUS_1519.value:
+                fill = build_continuous_1519_fill(order, row)
+            else:
+                fill = build_auction_fill(order, row)
             if fill is None:
                 logger.warning("[DATA] stage=paper_entry symbol=%s status=UNCONFIRMED", order.symbol)
                 order_rows.append(order_record(order, ORDER_STATUS_UNCONFIRMED))

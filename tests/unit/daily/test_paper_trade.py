@@ -388,11 +388,11 @@ def test_run_paper_session_entry_records_terminal_order_status_per_pick(tmp_path
     assert int(orders.loc[orders["symbol"] == "999999", "qty"].iloc[0]) == 0
     assert set(orders["order_id"]) == {f"2026-09-10:{s}:entry" for s in status}
 
-    # And: NAV는 진입 체결을 반영(34주 x 70,500 + 수수료 87원)
+    # And: NAV는 진입 체결을 반영(2% 현금 버퍼 적용: 33주 x 70,500 + 수수료 84원)
     nav = pd.read_parquet(tmp_path / "nav.parquet")
     assert len(nav) == 1
     assert nav.iloc[0]["as_of_date"] == "2026-09-10"
-    assert int(nav.iloc[0]["cash"]) == 7_602_913
+    assert int(nav.iloc[0]["cash"]) == 7_673_416
     assert int(nav.iloc[0]["n_open_positions"]) == 1
     trades = pd.read_parquet(tmp_path / "trades.parquet")
     assert trades.empty
@@ -1934,10 +1934,10 @@ def test_run_paper_session_entry_sizes_quantity_from_decision_price(tmp_path, mo
         )
     )
 
-    # Then: 수량은 지정가 10300원 기준 floor(3,333,333/10300)=323, 체결가는 확정 종가 10100
+    # Then: 수량은 지정가 10300원·2% 버퍼 기준 floor(3,266,666/10300)=317, 체결가는 확정 종가 10100
     assert n == 1
     fills = pd.read_parquet(tmp_path / "fills.parquet")
-    assert int(fills.iloc[0]["qty"]) == 323
+    assert int(fills.iloc[0]["qty"]) == 317
     assert int(fills.iloc[0]["fill_price"]) == 10100
 
 
@@ -1977,12 +1977,12 @@ def test_run_paper_session_entry_close_above_limit_is_unfilled(tmp_path, monkeyp
         )
     )
 
-    # Then: 체결 없이 UNFILLED로 기록되고, 주문 수량은 지정가 기준 floor(3,333,333/10300)=323
+    # Then: 체결 없이 UNFILLED로 기록되고, 주문 수량은 지정가·2% 버퍼 기준 floor(3,266,666/10300)=317
     assert n == 0
     assert not (tmp_path / "fills.parquet").exists()
     orders = pd.read_parquet(tmp_path / "orders.parquet")
     assert orders["status"].tolist() == ["UNFILLED"]
-    assert int(orders.iloc[0]["qty"]) == 323
+    assert int(orders.iloc[0]["qty"]) == 317
     assert int(orders.iloc[0]["limit_price"]) == 10300
 
 
@@ -2115,7 +2115,7 @@ def test_run_paper_session_entry_close_above_limit_is_unfilled_and_keeps_later_p
     assert orders.loc["BBB222", "status"] == "FILLED"
     assert orders.loc["CCC333", "status"] == "FILLED"
     nav = pd.read_parquet(tmp_path / "nav.parquet")
-    assert int(nav.iloc[0]["cash"]) == 3_539_766
+    assert int(nav.iloc[0]["cash"]) == 3_659_770
     assert int(nav.iloc[0]["cash"]) >= 0
 
 

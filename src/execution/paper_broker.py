@@ -24,7 +24,7 @@ import pandas as pd
 from src import settings
 from src.data.io_utils import atomic_write_parquet
 from src.data.session_calendar import SessionKind, resolve_session_day
-from src.execution.cost_model import BROKERAGE_SIDE_BP, statutory_bp_asof
+from src.execution.cost_model import BROKERAGE_SIDE_BP, krx_tick_size_asof, statutory_bp_asof
 
 logger = logging.getLogger(__name__)
 
@@ -202,6 +202,46 @@ def build_auction_fill(order: PaperOrder, decision_row: dict[str, Any]) -> Paper
         )
     return PaperFill(
         order.order_id, order.symbol, order.side, order.qty, close, execution_timestamp, "auction_close"
+    )
+
+
+def build_continuous_1519_fill(order: PaperOrder, snapshot_row: Mapping[str, Any]) -> PaperFill | None:
+    """Continuous-session 15:19 fill oracle using observable decision price plus 1 KRX tick."""
+    if order.side != "buy" or order.qty <= 0:
+        return None
+    raw_px = snapshot_row.get("결정_종가")
+    if raw_px is None or isinstance(raw_px, bool):
+        return None
+    try:
+        px_val = float(raw_px)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(px_val) or px_val <= 0.0:
+        return None
+    decision_px = round(px_val)
+    if decision_px <= 0:
+        return None
+    trade_ts = pd.Timestamp(order.decision_date)
+    if pd.isna(trade_ts):
+        return None
+    raw_market = snapshot_row.get("시장구분", "KOSPI")
+    market = str(raw_market) if raw_market is not None and pd.notna(raw_market) else "KOSPI"
+    tick = int(
+        krx_tick_size_asof(
+            np.array([float(decision_px)]),
+            np.array([trade_ts.to_datetime64()]),
+            np.array([market]),
+        )[0]
+    )
+    fill_price = decision_px + tick
+    return PaperFill(
+        order_id=order.order_id,
+        symbol=order.symbol,
+        side=order.side,
+        qty=order.qty,
+        fill_price=fill_price,
+        filled_at=order.placed_at,
+        trigger="continuous_1519",
     )
 
 
