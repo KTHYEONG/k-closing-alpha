@@ -1,8 +1,8 @@
 [Unit]
-Description=KCA daily predict (Mon-Fri 15:19:15 KST)
+Description=KCA daily predict (Mon-Fri 15:21 KST)
 
 [Timer]
-OnCalendar=Mon..Fri 15:19:15 Asia/Seoul
+OnCalendar=Mon..Fri 15:21:00 Asia/Seoul
 AccuracySec=1s
 Persistent=false
 Unit=kca-predict.service
