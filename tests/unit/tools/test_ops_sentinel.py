@@ -585,7 +585,7 @@ def test_repository_services_satisfy_expected_contract() -> None:
         "kca-core-snapshot.service": 600,
         "kca-offsite-verify.service": 900,
         "kca-retrain.service": 1800,
-        "kca-aftermarket-book.service": 16200,
+        "kca-aftermarket-book.service": 17400,
         "kca-premarket-book.service": 3300,
     }
     for unit, seconds in expected_units.items():

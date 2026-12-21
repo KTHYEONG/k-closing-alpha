@@ -1155,7 +1155,7 @@ def test_aftermarket_book_unit_is_bounded_alerting_and_ordered() -> None:
     install_text = (base / "install_systemd.sh").read_text(encoding="utf-8")
 
     # Then: 장시간 저녁 수집에 맞는 상한, 실패 알림, 15:40 KST 1초 정밀 발화
-    assert "TimeoutStartSec=4h40min" in service.splitlines()
+    assert "TimeoutStartSec=5h" in service.splitlines()
     assert "OnFailure=kca-alert@%n.service" in service
     assert "OnCalendar=Mon..Fri 15:40:00 Asia/Seoul" in timer.splitlines()
     assert "AccuracySec=1s" in timer.splitlines()

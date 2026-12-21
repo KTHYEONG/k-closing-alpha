@@ -10,9 +10,9 @@ EnvironmentFile=%h/quant-secrets/k-closing-alpha.env
 EnvironmentFile=%h/quant-secrets/kis-data.env
 Environment=TZ=Asia/Seoul
 Environment=KIS_DATA_ROLE=batch
-# 15:40 시작 → 20:20 하드 스톱 (정상 종료 ≈20:00)
-TimeoutStartSec=4h40min
-# 14-day max 15545.990s (or-vps, 2026-10-08); fixed-session exception: 16200s below the 4h40min kill timeout.
-X-ExpectedRuntimeSec=16200
+# 15:40 start -> 20:40 hard stop; normal end ~20:06-20:16 (supplement since 2026-12-06)
+TimeoutStartSec=5h
+# Measured 2026-12-07..12-21 (or-vps): max 16569s (15:40 start -> ~20:16); expected 17400s leaves ~14 min margin under the 5h kill timeout.
+X-ExpectedRuntimeSec=17400
 ExecStart=%h/.local/lib/kca/kca-run aftermarket-book --kis-data --admission standard --role batch -- uv run python -m src.daily.aftermarket_book
 ExecStopPost=-/usr/bin/docker rm -f kca-aftermarket-book
