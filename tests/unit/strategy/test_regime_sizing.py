@@ -270,7 +270,7 @@ def test_apply_regime_sizing_and_routing_empty_and_minimal_fallback() -> None:
         empty_out.columns
     )
 
-    minimal_picks = pd.DataFrame({"symbol": ["000001", "000002", "000003"], "pred": [0.03, 0.02, 0.01]})
+    minimal_picks = pd.DataFrame({"symbol": ["000001", "000002", "000003"], "pred": [0.02, 0.02, 0.02]})
     minimal_out = apply_regime_sizing_and_routing(minimal_picks, price_history=None, decision_date=decision_date)
     assert np.allclose(minimal_out["allocation"].to_numpy(dtype=np.float64), 1.0 / 3.0)
     assert (minimal_out["regime_status"] == RegimeStatus.NO_DATA_OPEN.value).all()
@@ -287,3 +287,70 @@ def test_apply_regime_sizing_and_routing_empty_and_minimal_fallback() -> None:
         ExecutionRoute.CONTINUOUS_1519.value,
         ExecutionRoute.AUCTION_1530.value,
     ]
+
+
+def test_score_tilt_weights_monotonic_and_conserving() -> None:
+    spec = RegimeSizingSpec(score_tilt_strength=0.6)
+    weights = compute_inverse_vol_weights(
+        [0.02, 0.02, 0.02],
+        pred_values=[0.001, 0.005, 0.015],
+        spec=spec,
+    )
+    assert weights.dtype == np.float64
+    assert np.all(np.isfinite(weights))
+    assert weights[2] > weights[1] > weights[0] > 0.0
+    assert float(np.sum(weights)) == pytest.approx(1.0)
+
+
+def test_score_tilt_zero_or_constant_or_missing_falls_back_to_pure_invvol() -> None:
+    rv = [0.02, 0.04]
+    expected = [2.0 / 3.0, 1.0 / 3.0]
+
+    assert compute_inverse_vol_weights(rv, pred_values=None).tolist() == pytest.approx(expected)
+    assert compute_inverse_vol_weights(
+        rv,
+        pred_values=[0.01, 0.05],
+        spec=RegimeSizingSpec(score_tilt_strength=0.0),
+    ).tolist() == pytest.approx(expected)
+    assert compute_inverse_vol_weights(rv, pred_values=[0.01, 0.01]).tolist() == pytest.approx(expected)
+    assert compute_inverse_vol_weights(rv, pred_values=[0.01, float("nan")]).tolist() == pytest.approx(expected)
+
+
+def test_score_tilt_clips_extreme_outlier_and_validates_spec() -> None:
+    weights = compute_inverse_vol_weights(
+        [0.02, 0.02, 0.02],
+        pred_values=[0.0, 0.0, 100.0],
+        pool_pred_std=0.01,
+    )
+    assert np.all(np.isfinite(weights))
+    assert np.all(weights > 0.0)
+    assert float(np.sum(weights)) == pytest.approx(1.0)
+    assert weights[0] == pytest.approx(weights[1])
+    assert weights[2] / weights[0] == pytest.approx(math.exp(0.6 * 4.0))
+
+    with pytest.raises(ValueError, match="score_tilt_strength"):
+        RegimeSizingSpec(score_tilt_strength=-0.1)
+    with pytest.raises(ValueError, match="score_tilt_z_clip"):
+        RegimeSizingSpec(score_tilt_z_clip=0.0)
+    with pytest.raises(ValueError, match="finite"):
+        RegimeSizingSpec(score_tilt_strength=float("nan"))
+    with pytest.raises(ValueError, match="pred_values"):
+        compute_inverse_vol_weights([0.02, 0.02], pred_values=[0.01])
+    with pytest.raises(ValueError, match="pred_values"):
+        compute_inverse_vol_weights([], pred_values=[0.01])
+
+
+def test_apply_regime_sizing_and_routing_applies_score_tilt_when_pred_present() -> None:
+    decision_date = pd.Timestamp("2026-09-10")
+    open_hist = _synthetic_overnight_history([0.0030] * 20, end_date="2026-09-10")
+    picks = pd.DataFrame({
+        "symbol": ["000001", "000002", "000003"],
+        "f_rv20": [0.02, 0.02, 0.02],
+        "pred": [0.001, 0.005, 0.015],
+        "tick_cost_bp": [5.0, 5.0, 5.0],
+    })
+    out = apply_regime_sizing_and_routing(picks, price_history=open_hist, decision_date=decision_date)
+    assert (out["regime_status"] == RegimeStatus.OPEN.value).all()
+    alloc = out["allocation"].to_numpy(dtype=np.float64)
+    assert alloc[2] > alloc[1] > alloc[0] > 0.0
+    assert float(np.sum(alloc)) == pytest.approx(1.0)

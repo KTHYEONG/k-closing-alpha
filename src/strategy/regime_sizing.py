@@ -28,6 +28,7 @@ __all__ = [
 
 _REGIME_REQUIRED_COLS: tuple[str, ...] = ("date", "symbol", "open", "close")
 _BP_PER_UNIT: float = 10000.0
+_SCORE_TILT_STD_EPS: float = 1e-6
 _KCA_POOL_CHG_MIN: float = 0.02
 _KCA_POOL_CHG_MAX: float = 0.10
 _KCA_POOL_MIN_TV_100M: float = 100.0
@@ -65,6 +66,8 @@ class RegimeSizingSpec:
     hybrid_tick_cost_cap_bp: float = 8.8
     hybrid_late_dip_threshold: float = -0.0066
     cash_buffer_ratio: float = 0.02
+    score_tilt_strength: float = 0.6
+    score_tilt_z_clip: float = 2.0
 
     def __post_init__(self) -> None:
         if self.window_days < 1:
@@ -84,6 +87,8 @@ class RegimeSizingSpec:
             "hybrid_tick_cost_cap_bp",
             "hybrid_late_dip_threshold",
             "cash_buffer_ratio",
+            "score_tilt_strength",
+            "score_tilt_z_clip",
         ):
             val = float(getattr(self, name))
             if not math.isfinite(val):
@@ -94,6 +99,10 @@ class RegimeSizingSpec:
             raise ValueError(f"inv_vol_fallback ({self.inv_vol_fallback}) < inv_vol_floor ({self.inv_vol_floor})")
         if not (0.0 <= self.cash_buffer_ratio < 1.0):
             raise ValueError(f"cash_buffer_ratio must be in [0, 1), got {self.cash_buffer_ratio}")
+        if self.score_tilt_strength < 0.0:
+            raise ValueError(f"score_tilt_strength must be >= 0, got {self.score_tilt_strength}")
+        if self.score_tilt_z_clip <= 0.0:
+            raise ValueError(f"score_tilt_z_clip must be > 0, got {self.score_tilt_z_clip}")
 
 
 DEFAULT_REGIME_SIZING_SPEC: RegimeSizingSpec = RegimeSizingSpec()
@@ -230,16 +239,49 @@ def compute_overnight_pool_regime(
 def compute_inverse_vol_weights(
     rv_values: Sequence[float] | np.ndarray | pd.Series,
     *,
+    pred_values: Sequence[float] | np.ndarray | pd.Series | None = None,
+    pool_pred_std: float | None = None,
     spec: RegimeSizingSpec = DEFAULT_REGIME_SIZING_SPEC,
 ) -> np.ndarray:
-    """Return normalized 1 / rv weights summing to 1.0, applying floor and fallback guards."""
+    """Return normalized inverse-volatility weights summing to 1.0, optionally tilted by clipped conviction z-scores."""
     arr = np.asarray(rv_values, dtype=np.float64).reshape(-1)
+    pred_arr: np.ndarray | None = None
+    if pred_values is not None:
+        pred_arr = np.asarray(pred_values, dtype=np.float64).reshape(-1)
+        if pred_arr.size != arr.size:
+            raise ValueError(
+                f"pred_values length ({pred_arr.size}) must match rv_values length ({arr.size})"
+            )
     if arr.size == 0:
         return np.empty(0, dtype=np.float64)
     valid_pos = np.isfinite(arr) & (arr > 0.0)
     eff_vol = np.where(valid_pos, np.maximum(arr, float(spec.inv_vol_floor)), float(spec.inv_vol_fallback))
     inv = 1.0 / eff_vol
-    return np.asarray(inv / float(inv.sum()), dtype=np.float64)
+    base = np.asarray(inv / float(inv.sum()), dtype=np.float64)
+    if pred_arr is None or spec.score_tilt_strength == 0.0 or arr.size < 2:
+        return base
+    finite_pred = np.isfinite(pred_arr)
+    if int(finite_pred.sum()) < 2:
+        return base
+    mu = float(np.mean(pred_arr[finite_pred]))
+    if (
+        pool_pred_std is not None
+        and math.isfinite(float(pool_pred_std))
+        and float(pool_pred_std) > _SCORE_TILT_STD_EPS
+    ):
+        sigma = float(pool_pred_std)
+    else:
+        sigma = float(np.std(pred_arr[finite_pred], ddof=0))
+    if not math.isfinite(sigma) or sigma <= _SCORE_TILT_STD_EPS:
+        return base
+    safe_pred = np.where(finite_pred, pred_arr, mu)
+    z = np.where(
+        finite_pred,
+        np.clip((safe_pred - mu) / sigma, -spec.score_tilt_z_clip, spec.score_tilt_z_clip),
+        0.0,
+    )
+    tilted = inv * np.exp(float(spec.score_tilt_strength) * z)
+    return np.asarray(tilted / float(tilted.sum()), dtype=np.float64)
 
 
 def classify_execution_route(
@@ -309,6 +351,7 @@ def apply_regime_sizing_and_routing(
     *,
     price_history: pd.DataFrame | None,
     decision_date: pd.Timestamp,
+    pool_pred_std: float | None = None,
     spec: RegimeSizingSpec = DEFAULT_REGIME_SIZING_SPEC,
 ) -> pd.DataFrame:
     """Apply overnight regime exposure, inverse-volatility weights, and execution routing to picks."""
@@ -330,7 +373,17 @@ def apply_regime_sizing_and_routing(
         rv_map = compute_trailing_rv20_map(price_history, decision_date, symbols, spec=spec)
         rv_values = np.asarray([rv_map.get(sym, float("nan")) for sym in symbols], dtype=np.float64)
 
-    weights = compute_inverse_vol_weights(rv_values, spec=spec)
+    pred_values = (
+        pd.to_numeric(out["pred"], errors="coerce").to_numpy(dtype=np.float64)
+        if "pred" in out.columns
+        else None
+    )
+    weights = compute_inverse_vol_weights(
+        rv_values,
+        pred_values=pred_values,
+        pool_pred_std=pool_pred_std,
+        spec=spec,
+    )
 
     if "tick_cost_bp" in out.columns:
         tick_arr = pd.to_numeric(out["tick_cost_bp"], errors="coerce").to_numpy(dtype=np.float64)
