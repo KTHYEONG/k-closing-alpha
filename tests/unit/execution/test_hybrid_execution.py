@@ -206,7 +206,7 @@ def test_paper_entry_hybrid_routes_continuous_and_auction_separately(tmp_path, m
                 "close": [10_000, 20_000],
                 "pred": [0.9, 0.5],
                 "execution_route": [ExecutionRoute.CONTINUOUS_1519.value, ExecutionRoute.AUCTION_1530.value],
-                "decided_at": [pd.Timestamp("2026-09-10 15:23:00", tz=kst)] * 2,
+                "decided_at": [pd.Timestamp("2026-09-10 15:19:30", tz=kst)] * 2,
             }
         ),
     )
@@ -343,7 +343,7 @@ def test_paper_entry_mixed_zero_allocation_skips_zero_pick(tmp_path, monkeypatch
                 "close": [10_000, 20_000],
                 "pred": [0.9, 0.1],
                 "execution_route": [ExecutionRoute.CONTINUOUS_1519.value, ExecutionRoute.AUCTION_1530.value],
-                "decided_at": [pd.Timestamp("2026-09-10 15:23:00", tz=kst)] * 2,
+                "decided_at": [pd.Timestamp("2026-09-10 15:19:30", tz=kst)] * 2,
             }
         ),
     )
@@ -379,3 +379,60 @@ def test_paper_entry_mixed_zero_allocation_skips_zero_pick(tmp_path, monkeypatch
     assert orders.loc["005930", "status"] == "FILLED"
     assert orders.loc["000660", "status"] == "ZERO_QTY"
     assert int(orders.loc["000660", "qty"]) == 0
+
+
+@pytest.mark.parametrize(
+    "decided_at",
+    [pd.Timestamp("2026-09-10 15:21:49", tz="Asia/Seoul"), pd.NaT, pd.Timestamp("2026-09-10 15:19:30"), "not-a-time"],
+    ids=["decided_after_fill", "missing", "naive", "unparseable"],
+)
+def test_paper_entry_continuous_route_downgrades_when_not_decided_by_fill_time(tmp_path, monkeypatch, decided_at) -> None:
+    # 2026-12-21: CONTINUOUS_1519 fills were stamped 15:20:00 while the decision was made 15:21:49 (lookahead).
+    kst = "Asia/Seoul"
+    monkeypatch.setattr(paper_trade.settings, "PAPER_SEED_CAPITAL", 10_000_000)
+    monkeypatch.setattr(paper_trade.settings, "ORDER_ENTRY_LIMIT_BUFFER_BP", 300.0)
+    monkeypatch.setattr(paper_trade.settings, "ORDER_MAX_NOTIONAL_PER_ORDER_KRW", 5_000_000)
+    monkeypatch.setattr(
+        paper_trade,
+        "load_topk_decision",
+        lambda _d: pd.DataFrame(
+            {
+                "symbol": ["005930"],
+                "allocation": [1.0],
+                "close": [10_000],
+                "pred": [0.9],
+                "execution_route": [ExecutionRoute.CONTINUOUS_1519.value],
+                "decided_at": [decided_at],
+            }
+        ),
+    )
+    ts = pd.Timestamp("2026-09-10 15:30:20", tz=kst)
+    monkeypatch.setattr(
+        paper_trade,
+        "fetch_archive_snapshot",
+        lambda _d: pd.DataFrame(
+            {
+                "종목코드": ["005930"],
+                "결정_종가": [10_000.0],
+                "종가": [10_100.0],
+                "종가_확정": [True],
+                "시장구분": ["KOSPI"],
+                "execution_timestamp": [ts],
+            }
+        ),
+    )
+    ledger = PaperLedger(root=tmp_path)
+
+    asyncio.run(
+        paper_trade.run_paper_session(
+            pd.Timestamp("2026-09-10"),
+            phase="entry",
+            ledger=ledger,
+            session=None,
+            now_fn=lambda: pd.Timestamp("2026-09-10 15:34:00", tz=kst),
+        )
+    )
+
+    fills_path = tmp_path / "fills.parquet"
+    triggers = set(pd.read_parquet(fills_path)["trigger"]) if fills_path.exists() else set()
+    assert "continuous_1519" not in triggers

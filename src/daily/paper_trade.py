@@ -12,7 +12,7 @@ import asyncio
 import functools
 import logging
 import math
-from collections.abc import Awaitable, Callable, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 from enum import StrEnum
@@ -230,6 +230,44 @@ def _entry_picks(picks: pd.DataFrame) -> list[EntryPick]:
             )
         )
     return entry_picks
+
+
+def _causal_routes(
+    route_by_symbol: Mapping[str, str], picks: pd.DataFrame, placed_at: pd.Timestamp
+) -> dict[str, str]:
+    """Send CONTINUOUS_1519 picks to the closing auction unless the decision existed by the continuous fill time.
+
+    A continuous fill is stamped at ``placed_at``; a decision made after it would fill on a price the model could not
+    have acted on (2026-12-21: fills 15:20:00, decided 15:21:49). Missing or naive timestamps fail closed the same way.
+    """
+    routes = dict(route_by_symbol)
+    continuous = [s for s, r in routes.items() if r == ExecutionRoute.CONTINUOUS_1519.value]
+    if not continuous:
+        return routes
+    latest: pd.Timestamp | None = None
+    causal = "decided_at" in picks.columns and len(picks) > 0
+    if causal:
+        for raw_ts in picks["decided_at"].tolist():
+            try:
+                decided = pd.Timestamp(raw_ts)
+            except (TypeError, ValueError):
+                causal = False
+                break
+            if pd.isna(decided) or decided.tzinfo is None:
+                causal = False
+                break
+            latest = decided if latest is None or decided > latest else latest
+    if causal and latest is not None and latest <= placed_at:
+        return routes
+    for symbol in continuous:
+        routes[symbol] = ExecutionRoute.AUCTION_1530.value
+    logger.warning(
+        "[DATA] stage=paper_entry status=ROUTE_DOWNGRADED reason=decided_after_continuous_fill n=%d decided_at=%s placed_at=%s",
+        len(continuous),
+        latest.isoformat() if latest is not None else "-",
+        placed_at.isoformat(),
+    )
+    return routes
 
 
 def build_entry_orders(
@@ -637,6 +675,7 @@ async def _run_entry(
         if session_day.kind in (SessionKind.SHIFTED, SessionKind.UNKNOWN):
             missed_auction = True
         placed_at = _placed_at(date_str, PAPER_ENTRY_HHMMSS)
+        route_by_symbol = _causal_routes(route_by_symbol, picks, placed_at)
         cash = int(build_nav_snapshot(ledger.load_effective_fills(), eff_seed_capital, date_str).iloc[0]["cash"])
         capital = max(0, cash)
         cash_buffer_ratio = DEFAULT_REGIME_SIZING_SPEC.cash_buffer_ratio
