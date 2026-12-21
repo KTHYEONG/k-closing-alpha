@@ -430,7 +430,7 @@ def test_retrain_train_tier_bundles_branch_and_fail_open(tmp_path, monkeypatch) 
     monkeypatch.setattr(core, "train_core_bundle", _fake_train)
     published_dirs: list[str] = []
 
-    def _fake_publish(bundle, *, live_dir, verdict, attempted_at):
+    def _fake_publish(bundle, *, live_dir, verdict, attempted_at, override_reason=None):
         published_dirs.append(live_dir)
 
     monkeypatch.setattr(retrain_mod, "_publish_bundle", _fake_publish)

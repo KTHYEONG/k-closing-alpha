@@ -10,6 +10,8 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import shutil
+import uuid
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
@@ -17,6 +19,8 @@ from typing import Any
 import pandas as pd
 
 RETRAIN_REGISTRY_FILENAME: str = "retrain_registry.jsonl"
+RETRAIN_BACKUPS_DIRNAME: str = "backups"
+LIVE_BUNDLE_FILENAME: str = "sizing_pipeline_bundle.joblib"
 RETRAIN_OUTCOME_PROMOTED: str = "PROMOTED"
 RETRAIN_OUTCOME_PROMOTED_UNGATED: str = "PROMOTED_UNGATED"
 RETRAIN_OUTCOME_REJECTED: str = "REJECTED"
@@ -58,6 +62,22 @@ def resolve_code_commit_env(environ: Mapping[str, str] | None = None) -> str:
     return value or "UNKNOWN"
 
 
+def backup_live_bundle(live_dir: str | Path, *, attempted_at: pd.Timestamp) -> Path | None:
+    """Atomically copy an existing live bundle in live_dir into live_dir / 'backups' before overwrite, or return None."""
+    live_path = Path(live_dir) / LIVE_BUNDLE_FILENAME
+    if not live_path.is_file():
+        return None
+    sha = bundle_sha256_prefix(live_path)
+    stamp = pd.Timestamp(attempted_at).strftime("%Y%m%dT%H%M%S")
+    backups_dir = Path(live_dir) / RETRAIN_BACKUPS_DIRNAME
+    backups_dir.mkdir(parents=True, exist_ok=True)
+    target = backups_dir / f"sizing_pipeline_bundle_{stamp}_{sha}.joblib"
+    tmp_path = backups_dir / f".{target.name}.{uuid.uuid4().hex}.tmp"
+    shutil.copy2(live_path, tmp_path)
+    os.replace(tmp_path, target)
+    return target
+
+
 def build_retrain_record(
     *,
     outcome: str,
@@ -67,6 +87,8 @@ def build_retrain_record(
     reasons: Sequence[str],
     attempted_at: pd.Timestamp,
     code_commit: str,
+    override_reason: str | None = None,
+    backup_path: str | Path | None = None,
 ) -> dict[str, Any]:
     """Build one registry row for a retrain attempt.
 
@@ -78,6 +100,8 @@ def build_retrain_record(
         reasons: Gate reason strings.
         attempted_at: Attempt timestamp.
         code_commit: Code commit the retrain image was built from.
+        override_reason: Mandatory rationale when promotion gate was skipped, or None.
+        backup_path: Path to archived prior live bundle when overwritten, or None.
 
     Returns:
         Ordered record dict ready for JSONL append.
@@ -87,6 +111,7 @@ def build_retrain_record(
     """
     if outcome not in RETRAIN_OUTCOMES:
         raise ValueError(f"unknown retrain outcome {outcome!r}; expected one of {RETRAIN_OUTCOMES}")
+    clean_override = override_reason.strip() if isinstance(override_reason, str) and override_reason.strip() else None
     return {
         "attempted_at": pd.Timestamp(attempted_at).isoformat(timespec="seconds"),
         "outcome": outcome,
@@ -100,6 +125,9 @@ def build_retrain_record(
         "bundle_path": str(bundle_path),
         "bundle_sha": bundle_sha256_prefix(bundle_path),
         "code_commit": code_commit,
+        "train_universe": bundle.get("train_universe"),
+        "override_reason": clean_override,
+        "backup_path": None if backup_path is None else str(backup_path),
     }
 
 

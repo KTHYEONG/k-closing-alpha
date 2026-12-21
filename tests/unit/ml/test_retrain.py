@@ -216,7 +216,7 @@ def test_retrain_bundle_path_never_imports_universe_research(tmp_path, monkeypat
     monkeypatch.setattr(mod, "save_production_bundle", _fake_save)
     monkeypatch.delitem(sys.modules, "src.ml.universe_research", raising=False)
 
-    main(["--train-ranker-bundle", "--skip-promotion-gate", "--export-dir", str(tmp_path)])
+    main(["--train-ranker-bundle", "--skip-promotion-gate", "--override-reason", "certified test override", "--export-dir", str(tmp_path)])
 
     assert "src.ml.universe_research" not in sys.modules
 
@@ -612,7 +612,7 @@ def test_retrain_skip_promotion_gate_publishes_without_evaluating(tmp_path, monk
     monkeypatch.setattr(mod, "build_gate_eval_frame", _never)
 
     # When
-    main(["--train-ranker-bundle", "--skip-promotion-gate", "--export-dir", str(tmp_path)])
+    main(["--train-ranker-bundle", "--skip-promotion-gate", "--override-reason", "certified test override", "--export-dir", str(tmp_path)])
 
     # Then
     assert saved == [str(tmp_path / "topk_ranker")]
@@ -723,7 +723,7 @@ def test_retrain_cutover_manual_promotion_publishes_002_bundle(tmp_path, monkeyp
     monkeypatch.setattr(mod, "evaluate_retrain_promotion", _never)
     monkeypatch.setattr(mod, "build_gate_eval_frame", _never)
 
-    main(["--train-ranker-bundle", "--skip-promotion-gate", "--export-dir", str(tmp_path)])
+    main(["--train-ranker-bundle", "--skip-promotion-gate", "--override-reason", "certified test override", "--export-dir", str(tmp_path)])
 
     rows = [json.loads(line) for line in (live_dir / "retrain_registry.jsonl").read_text(encoding="utf-8").splitlines()]
     assert [r["outcome"] for r in rows] == ["PROMOTED_UNGATED"]
@@ -973,7 +973,7 @@ def test_retrain_skip_gate_records_ungated_pit_status(tmp_path, monkeypatch) -> 
 
     monkeypatch.setattr(mod, "save_production_bundle", _fake_save)
 
-    main(["--train-ranker-bundle", "--skip-promotion-gate", "--export-dir", str(tmp_path)])
+    main(["--train-ranker-bundle", "--skip-promotion-gate", "--override-reason", "certified test override", "--export-dir", str(tmp_path)])
 
     stored = load(tmp_path / "topk_ranker" / "sizing_pipeline_bundle.joblib")
     assert stored["pit_certification"]["gate_status"] == "UNGATED"
@@ -1301,12 +1301,90 @@ def test_core_branch_skip_gate_publishes(tmp_path, monkeypatch) -> None:
     evaluated: list[object] = []
     monkeypatch.setattr(mod_, "evaluate_retrain_promotion", lambda *args, **kwargs: evaluated.append(args))
 
-    mod_.main(["--train-core-bundle", "--skip-promotion-gate", "--export-dir", str(tmp_path)])
+    mod_.main(["--train-core-bundle", "--skip-promotion-gate", "--override-reason", "certified test override", "--export-dir", str(tmp_path)])
 
     assert evaluated == []
     assert saved == [str(tmp_path / "topk_ranker")]
     rows = [json.loads(line) for line in (tmp_path / "topk_ranker" / "retrain_registry.jsonl").read_text(encoding="utf-8").splitlines()]
     assert [row["outcome"] for row in rows] == ["PROMOTED_UNGATED"]
+
+
+def test_skip_promotion_gate_requires_override_reason_fail_closed(tmp_path, monkeypatch) -> None:
+    import pytest
+
+    import src.ml.retrain as mod
+
+    monkeypatch.setattr(mod, "require_production_store", lambda: None)
+    monkeypatch.setattr(mod, "configure_cli_logging", lambda: None)
+    monkeypatch.setattr(mod.settings, "PRICE_HISTORY_PARQUET_PATH", tmp_path / "missing.parquet")
+
+    with pytest.raises(ValueError, match="--override-reason"):
+        mod.main(["--train-core-bundle", "--skip-promotion-gate", "--export-dir", str(tmp_path)])
+
+    with pytest.raises(ValueError, match="--override-reason"):
+        mod.main([
+            "--train-ranker-bundle",
+            "--skip-promotion-gate",
+            "--override-reason",
+            "   ",
+            "--export-dir",
+            str(tmp_path),
+        ])
+
+
+def test_publish_bundle_backs_up_existing_live_bundle_and_records_registry(tmp_path, monkeypatch) -> None:
+    import json
+
+    import pandas as pd
+
+    import src.ml.retrain as mod
+    from src.ml.retrain_registry import LIVE_BUNDLE_FILENAME, RETRAIN_BACKUPS_DIRNAME, bundle_sha256_prefix
+
+    live_dir = tmp_path / "topk_ranker"
+    live_dir.mkdir()
+    prior_bytes = b"prior-live-bundle-content"
+    live_path = live_dir / LIVE_BUNDLE_FILENAME
+    live_path.write_bytes(prior_bytes)
+    prior_sha = bundle_sha256_prefix(live_path)
+
+    def _fake_save(bundle, export_dir):
+        path = tmp_path / "topk_ranker" / LIVE_BUNDLE_FILENAME
+        path.write_bytes(b"new-promoted-bundle-content")
+        return str(path)
+
+    monkeypatch.setattr(mod, "save_production_bundle", _fake_save)
+    monkeypatch.setenv("KCA_CODE_COMMIT", "testsha1")
+    attempted_at = pd.Timestamp("2026-12-20 22:05:00", tz="Asia/Seoul")
+    bundle = {
+        "strategy_id": "KCA-TOPK-COSTAWARE-002",
+        "training_cutoff": "2026-12-18",
+        "train_start": "2021-01-04",
+        "trained_at": "2026-12-20T22:05:00+09:00",
+        "feature_cols": ["f1", "f2"],
+        "top_k": 3,
+        "train_universe": {"min_market_cap": 100.0},
+    }
+
+    mod._publish_bundle(
+        bundle,
+        live_dir=str(live_dir),
+        verdict=None,
+        attempted_at=attempted_at,
+        override_reason="  oos verified  ",
+    )
+
+    backups = list((live_dir / RETRAIN_BACKUPS_DIRNAME).glob("sizing_pipeline_bundle_*.joblib"))
+    assert len(backups) == 1
+    assert backups[0].name == f"sizing_pipeline_bundle_20261220T220500_{prior_sha}.joblib"
+    assert backups[0].read_bytes() == prior_bytes
+    assert live_path.read_bytes() == b"new-promoted-bundle-content"
+
+    rows = [json.loads(line) for line in (live_dir / "retrain_registry.jsonl").read_text(encoding="utf-8").splitlines()]
+    assert len(rows) == 1
+    assert rows[0]["outcome"] == "PROMOTED_UNGATED"
+    assert rows[0]["backup_path"] == str(backups[0])
+    assert rows[0]["override_reason"] == "oos verified"
+    assert rows[0]["train_universe"] == {"min_market_cap": 100.0}
 
 
 def test_retrain_train_core_bundle_missing_price_history_raises(tmp_path, monkeypatch) -> None:
@@ -1374,7 +1452,7 @@ def test_train_core_bundle_branch_logs_every_step_in_order(tmp_path, monkeypatch
     caplog.set_level(logging.INFO, logger="src.ml.retrain")
     mod_, saved = _stage_core_branch(tmp_path, monkeypatch, live=None)
 
-    mod_.main(["--train-core-bundle", "--skip-promotion-gate", "--export-dir", str(tmp_path)])
+    mod_.main(["--train-core-bundle", "--skip-promotion-gate", "--override-reason", "certified test override", "--export-dir", str(tmp_path)])
 
     steps = [re.search(r"step=(\w+) status=OK", m).group(1) for m in caplog.messages if "stage=retrain_step" in m]
     assert steps == [
@@ -1385,3 +1463,81 @@ def test_train_core_bundle_branch_logs_every_step_in_order(tmp_path, monkeypatch
     assert saved == [str(tmp_path / "topk_ranker")]
     rows = [json.loads(line) for line in (tmp_path / "topk_ranker" / "retrain_registry.jsonl").read_text(encoding="utf-8").splitlines()]
     assert [row["outcome"] for row in rows] == ["PROMOTED_UNGATED"]
+
+
+def test_skip_promotion_gate_requires_override_reason_fail_closed(tmp_path, monkeypatch) -> None:
+    import pytest
+
+    import src.ml.retrain as mod
+
+    monkeypatch.setattr(mod, "require_production_store", lambda: None)
+    monkeypatch.setattr(mod, "configure_cli_logging", lambda: None)
+    monkeypatch.setattr(mod.settings, "PRICE_HISTORY_PARQUET_PATH", tmp_path / "missing.parquet")
+
+    with pytest.raises(ValueError, match="--override-reason"):
+        mod.main(["--train-core-bundle", "--skip-promotion-gate", "--export-dir", str(tmp_path)])
+
+    with pytest.raises(ValueError, match="--override-reason"):
+        mod.main([
+            "--train-ranker-bundle",
+            "--skip-promotion-gate",
+            "--override-reason",
+            "   ",
+            "--export-dir",
+            str(tmp_path),
+        ])
+
+
+def test_publish_bundle_backs_up_existing_live_bundle_and_records_registry(tmp_path, monkeypatch) -> None:
+    import json
+
+    import pandas as pd
+
+    import src.ml.retrain as mod
+    from src.ml.retrain_registry import LIVE_BUNDLE_FILENAME, RETRAIN_BACKUPS_DIRNAME, bundle_sha256_prefix
+
+    live_dir = tmp_path / "topk_ranker"
+    live_dir.mkdir()
+    prior_bytes = b"prior-live-bundle-content"
+    live_path = live_dir / LIVE_BUNDLE_FILENAME
+    live_path.write_bytes(prior_bytes)
+    prior_sha = bundle_sha256_prefix(live_path)
+
+    def _fake_save(bundle, export_dir):
+        path = tmp_path / "topk_ranker" / LIVE_BUNDLE_FILENAME
+        path.write_bytes(b"new-promoted-bundle-content")
+        return str(path)
+
+    monkeypatch.setattr(mod, "save_production_bundle", _fake_save)
+    monkeypatch.setenv("KCA_CODE_COMMIT", "testsha1")
+    attempted_at = pd.Timestamp("2026-12-20 22:05:00", tz="Asia/Seoul")
+    bundle = {
+        "strategy_id": "KCA-TOPK-COSTAWARE-002",
+        "training_cutoff": "2026-12-18",
+        "train_start": "2021-01-04",
+        "trained_at": "2026-12-20T22:05:00+09:00",
+        "feature_cols": ["f1", "f2"],
+        "top_k": 3,
+        "train_universe": {"min_market_cap": 100.0},
+    }
+
+    mod._publish_bundle(
+        bundle,
+        live_dir=str(live_dir),
+        verdict=None,
+        attempted_at=attempted_at,
+        override_reason="  oos verified  ",
+    )
+
+    backups = list((live_dir / RETRAIN_BACKUPS_DIRNAME).glob("sizing_pipeline_bundle_*.joblib"))
+    assert len(backups) == 1
+    assert backups[0].name == f"sizing_pipeline_bundle_20261220T220500_{prior_sha}.joblib"
+    assert backups[0].read_bytes() == prior_bytes
+    assert live_path.read_bytes() == b"new-promoted-bundle-content"
+
+    rows = [json.loads(line) for line in (live_dir / "retrain_registry.jsonl").read_text(encoding="utf-8").splitlines()]
+    assert len(rows) == 1
+    assert rows[0]["outcome"] == "PROMOTED_UNGATED"
+    assert rows[0]["backup_path"] == str(backups[0])
+    assert rows[0]["override_reason"] == "oos verified"
+    assert rows[0]["train_universe"] == {"min_market_cap": 100.0}

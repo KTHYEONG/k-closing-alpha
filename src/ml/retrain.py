@@ -38,6 +38,7 @@ from src.ml.retrain_registry import (
     RETRAIN_OUTCOME_REJECTED,
     RETRAIN_REGISTRY_FILENAME,
     append_retrain_record,
+    backup_live_bundle,
     build_retrain_record,
     resolve_code_commit_env,
 )
@@ -62,6 +63,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--universe-research", action="store_true", help="reconstruct full-market panels for a ScreenConfig family, train the ranker on each, print/save the model-free-vs-ranked-vs-CPCV comparison")
     parser.add_argument("--cost-aware-backtest", action="store_true", help="run the model-free COST_AWARE top-k regime-gated backtest against full price_history")
     parser.add_argument("--skip-promotion-gate", action="store_true", help="publish the retrained bundle without the weekly promotion gate (use only after manually certifying a feature-contract, strategy or screen change)")
+    parser.add_argument("--override-reason", default=None, help="mandatory rationale and verification reference when --skip-promotion-gate is set")
     parser.add_argument("--train-ranker-bundle", action="store_true", help="train and persist the certified top-3 cost-aware production bundle (build_inline_bundle on the certification-regime population via train_production_bundle)")
     parser.add_argument("--train-core-bundle", action="store_true", help="trains the PIT-CORE bundle from the 15:20 row store")
     parser.add_argument("--train-tier-bundles", action="store_true", help="train and publish capital-scale tier PIT-CORE bundles (M2_Mid200, M3_Large300)")
@@ -79,27 +81,71 @@ def build_arg_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _require_override_reason(skip_promotion_gate: bool, override_reason: str | None) -> str | None:
+    if not skip_promotion_gate:
+        return None
+    if override_reason is None or not override_reason.strip():
+        raise ValueError("--skip-promotion-gate requires a non-empty --override-reason")
+    return override_reason.strip()
+
+
 def _publish_bundle(
     bundle: dict[str, Any],
     *,
     live_dir: str,
     verdict: PromotionVerdict | None,
     attempted_at: pd.Timestamp,
+    override_reason: str | None = None,
 ) -> None:
     """Save a candidate as rejected or live and append its registry record; verdict None means ungated."""
     registry_path = Path(live_dir) / RETRAIN_REGISTRY_FILENAME
     if verdict is not None and not verdict.promote:
         rejected_path = save_production_bundle(bundle, export_dir=os.path.join(live_dir, "rejected"))
-        append_retrain_record(registry_path, build_retrain_record(outcome=RETRAIN_OUTCOME_REJECTED, bundle=bundle, bundle_path=rejected_path, agreement=verdict.agreement, reasons=verdict.reasons, attempted_at=attempted_at, code_commit=resolve_code_commit_env()))
+        append_retrain_record(
+            registry_path,
+            build_retrain_record(
+                outcome=RETRAIN_OUTCOME_REJECTED,
+                bundle=bundle,
+                bundle_path=rejected_path,
+                agreement=verdict.agreement,
+                reasons=verdict.reasons,
+                attempted_at=attempted_at,
+                code_commit=resolve_code_commit_env(),
+                override_reason=None,
+                backup_path=None,
+            ),
+        )
         raise RuntimeError(
             f"retrain promotion gate rejected the candidate (live bundle kept): {list(verdict.reasons)}; "
             f"candidate saved at {rejected_path}"
         )
     outcome = RETRAIN_OUTCOME_PROMOTED_UNGATED if verdict is None else RETRAIN_OUTCOME_PROMOTED
     agreement = None if verdict is None else verdict.agreement
+    backup_path = backup_live_bundle(live_dir, attempted_at=attempted_at)
     path = save_production_bundle(bundle, export_dir=live_dir)
-    append_retrain_record(registry_path, build_retrain_record(outcome=outcome, bundle=bundle, bundle_path=path, agreement=agreement, reasons=(), attempted_at=attempted_at, code_commit=resolve_code_commit_env()))
-    logger.info("[EVAL] stage=train_ranker_bundle path=%s top_k=%s train_start=%s trained_at=%s outcome=%s", path, bundle.get("top_k"), bundle.get("train_start"), bundle.get("trained_at"), outcome)
+    append_retrain_record(
+        registry_path,
+        build_retrain_record(
+            outcome=outcome,
+            bundle=bundle,
+            bundle_path=path,
+            agreement=agreement,
+            reasons=(),
+            attempted_at=attempted_at,
+            code_commit=resolve_code_commit_env(),
+            override_reason=override_reason,
+            backup_path=backup_path,
+        ),
+    )
+    logger.info(
+        "[EVAL] stage=train_ranker_bundle path=%s top_k=%s train_start=%s trained_at=%s outcome=%s backup_path=%s",
+        path,
+        bundle.get("top_k"),
+        bundle.get("train_start"),
+        bundle.get("trained_at"),
+        outcome,
+        backup_path,
+    )
 
 
 def _peak_rss_mb() -> int:
@@ -201,6 +247,7 @@ def _train_and_publish_tier_bundles(
                 live_dir=str(tier_bundle_dir(export_dir, bundle_spec.bundle_id)),
                 verdict=None,
                 attempted_at=attempted_at,
+                override_reason="tier_bundle_ungated",
             )
             published.append(bundle_spec.bundle_id)
         except Exception as exc:
@@ -259,6 +306,7 @@ def main(argv: list[str] | None = None) -> None:
         return
 
     if args.train_ranker_bundle:
+        override_reason = _require_override_reason(args.skip_promotion_gate, args.override_reason)
         from src.ml.research.v3_engine import load_and_prepare_price_history
 
         if not os.path.exists(settings.PRICE_HISTORY_PARQUET_PATH):
@@ -308,10 +356,11 @@ def main(argv: list[str] | None = None) -> None:
             bundle[PIT_CERTIFICATION_BUNDLE_KEY] = pit_certification_metadata(
                 None, gate_mode=args.pit_gate_mode, gate_status="UNGATED", gate_reasons=(),
             )
-        _publish_bundle(bundle, live_dir=live_dir, verdict=verdict, attempted_at=attempted_at)
+        _publish_bundle(bundle, live_dir=live_dir, verdict=verdict, attempted_at=attempted_at, override_reason=override_reason)
         return
 
     if args.train_core_bundle:
+        override_reason = _require_override_reason(args.skip_promotion_gate, args.override_reason)
         from src.ml.pit_core_train import build_core_gate_eval_frame, build_core_training_frame, train_core_bundle
         from src.strategy.store import strategy_values
 
@@ -345,7 +394,7 @@ def main(argv: list[str] | None = None) -> None:
                     None, gate_mode="off", gate_status="UNGATED", gate_reasons=(),
                 )
         with _timed_step("publish_bundle"):
-            _publish_bundle(bundle, live_dir=live_dir, verdict=verdict, attempted_at=attempted_at)
+            _publish_bundle(bundle, live_dir=live_dir, verdict=verdict, attempted_at=attempted_at, override_reason=override_reason)
         with _timed_step("train_tier_bundles"):
             _train_and_publish_tier_bundles(
                 ph,

@@ -270,6 +270,7 @@ def train_core_bundle(
     frame: pd.DataFrame,
     *,
     spec: StrategySpec = PRODUCTION_STRATEGY,
+    train_universe_spec: UniverseSpec | None = None,
     model_params: Mapping[str, Any],
     seeds: tuple[int, ...],
     min_train_rows: int = TRAIN_POOL_MIN_ROWS,
@@ -300,11 +301,13 @@ def train_core_bundle(
     )
     if list(bundle["feature_cols"]) != list(PIT_CORE_FEATURE_COLS):
         raise RuntimeError("trained feature_cols differ from PIT_CORE_FEATURE_COLS")
+    eff_train_u = training_universe(spec.universe) if train_universe_spec is None else train_universe_spec
     bundle["strategy_id"] = spec.strategy_id
     bundle["top_k"] = int(spec.top_k)
     bundle["train_start"] = str(pd.Timestamp(frame["date"].min()).date())
     bundle["certification_regime_start"] = str(CERT_REGIME_START.date())
     bundle["select_universe"] = _universe_dict(spec)
+    bundle["train_universe"] = dataclasses.asdict(eff_train_u)
     bundle["label_mode"] = LABEL_MODE
     bundle["model_params"] = eff_params
     bundle["seeds"] = list(seeds)
