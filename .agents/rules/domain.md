@@ -26,6 +26,7 @@ paths:
 - **Statistical Humility:** Never present trial-and-error metrics as independent discoveries without explicit haircuts for trial multiplicity.
 - **Parameter Surface Robustness:** No knife-edge alpha; require stable plateaus across neighboring regimes.
 - **Strict Out-of-Sample Isolation:** Keep discovery/training and evaluation temporally separated; never leak validation statistics into model formulation.
+- **Production-Parity Certification:** Before speccing or promoting any ML train-pool, feature, objective, or sizing change, evaluate against the baseline via src.ml.research.eval_api (evaluate_production_pit_core + compare_against_baseline); ad-hoc EOD scripts are ideation-only and never certification evidence.
 
 ## 5. Tail-Risk & Ruin
 - **Conservation Law:** Ledgers (cash, asset units, fees, taxes) reconcile exactly in integer base units (KRW/cents) or `Decimal`; float valuations use `rtol`/`atol` (`pytest.approx`), never exact equality.
