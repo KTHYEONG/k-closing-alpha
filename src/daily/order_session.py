@@ -60,6 +60,7 @@ from src.execution.order_gateway import (
     resend_enabled,
 )
 from src.execution.order_journal import IntentState, IntentStatus, OpenLot, OrderJournal
+from src.strategy.regime_sizing import DEFAULT_REGIME_SIZING_SPEC
 from src.strategy.store import StrategyStoreError, require_production_store
 from src.tools.run_outcome import (
     RUN_OUTCOME_DEGRADED,
@@ -514,7 +515,12 @@ async def _run_entry(
                 continue
             priced.append(EntryPick(symbol=pick["symbol"], allocation=pick["allocation"],
                                     pred=pick["pred"], decision_price=pick["close"], limit_price=price))
-        quantities = size_entry_orders(priced, capital, settings.ORDER_MAX_NOTIONAL_PER_ORDER_KRW)
+        quantities = size_entry_orders(
+            priced,
+            capital,
+            settings.ORDER_MAX_NOTIONAL_PER_ORDER_KRW,
+            cash_buffer_ratio=DEFAULT_REGIME_SIZING_SPEC.cash_buffer_ratio,
+        )
         intents: list[OrderIntent] = []
         for candidate in priced:
             qty = quantities.get(candidate.symbol, 0)
