@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import os
 from collections.abc import Sequence
+from datetime import datetime
 from pathlib import Path
 
 import pandas as pd
@@ -16,9 +18,16 @@ from src.backfill.altdata.krx_api import (
     KRX_ENDPOINT_STK_BASE_INFO,
     fetch_krx_openapi_day_strict,
 )
-from src.daily.broker_classification import BROKER_CLASSIFICATION_DATASET, compare_classification
+from src.config.broker_source import BROKER_KRX_VALIDATION_UNTIL
+from src.config.market_session import KRX_REGULAR_HOUR_FLOOR
+from src.daily.broker_classification import (
+    BROKER_CLASSIFICATION_DATASET,
+    compare_classification,
+    run_broker_classification,
+)
 from src.daily.broker_rows import broker_source_active
-from src.data.capture_contracts import PageObserver
+from src.daily.price_ingest import expected_panel_date
+from src.data.capture_contracts import SEOUL, PageObserver
 from src.data.parquet_codec import write_altdata_panel_parquet
 from src.data.research_store import read_research_partition, research_partition_path
 from src.data.screenable_class import SECURITY_CLASSIFICATION_PARQUET_FILENAME
@@ -184,6 +193,85 @@ def classification_from_broker(trade_date: pd.Timestamp) -> pd.DataFrame:
     return out[list(SECURITY_CLASSIFICATION_COLUMNS)]
 
 
+def _kst_now() -> pd.Timestamp:
+    return pd.Timestamp.now(tz="Asia/Seoul").tz_localize(None)
+
+
+def _late_capture(day: pd.Timestamp) -> pd.DataFrame:
+    """Run the 18:45 broker classification of `day` after the fact and read its partition; empty on failure."""
+    moment = datetime(day.year, day.month, day.day, 18, 45, tzinfo=SEOUL)
+    try:
+        rc = asyncio.run(run_broker_classification(now=moment))
+    except (OSError, RuntimeError, ValueError) as exc:
+        logger.warning(
+            "[DATA] stage=security_classification_recovery status=FAILED source=late_capture date=%s error=%s",
+            day.date().isoformat(),
+            type(exc).__name__,
+        )
+        return pd.DataFrame(columns=list(SECURITY_CLASSIFICATION_COLUMNS))
+    if rc != 0:
+        return pd.DataFrame(columns=list(SECURITY_CLASSIFICATION_COLUMNS))
+    return classification_from_broker(day)
+
+
+def classification_recovery(
+    trade_date: pd.Timestamp, *, run_day: pd.Timestamp, path: Path, resolved: Sequence[pd.DataFrame] = ()
+) -> tuple[pd.DataFrame, str]:
+    """Classification of a date whose broker snapshot is missing, without calling KRX.
+
+    Rows already stored for trade_date win. A late broker capture is used when trade_date is the session right before run_day and run_day has not
+    opened yet when the capture completes, so the designations were known before the decision that uses them.
+    Otherwise the latest date strictly before trade_date is carried forward, never a later one.
+
+    Args:
+        trade_date: Trading date whose classification is needed.
+        run_day: Run day (date-only meaning).
+        path: Classification panel parquet.
+        resolved: Frames of earlier dates resolved in the same run and not yet written to path.
+
+    Returns:
+        Tuple of (frame with SECURITY_CLASSIFICATION_COLUMNS, source), source being stored, late_capture, carried,
+        or missing with an empty frame.
+    """
+    day = pd.Timestamp(trade_date).normalize()
+    run = pd.Timestamp(run_day).normalize()
+    known = [frame[list(SECURITY_CLASSIFICATION_COLUMNS)] for frame in resolved if not frame.empty]
+    if path.exists():
+        known.insert(0, pd.read_parquet(path)[list(SECURITY_CLASSIFICATION_COLUMNS)])
+    panel = pd.concat(known, ignore_index=True) if known else pd.DataFrame(columns=list(SECURITY_CLASSIFICATION_COLUMNS))
+    dates = pd.to_datetime(panel["date"]).dt.normalize()
+    stored = panel[dates == day]
+    if not stored.empty:
+        return stored.reset_index(drop=True), "stored"
+
+    def _before_open() -> bool:
+        now = _kst_now()
+        return bool(now.normalize() == run and now.strftime("%H%M%S") < KRX_REGULAR_HOUR_FLOOR)
+
+    if expected_panel_date(run) == day and _before_open():
+        frame = _late_capture(day)
+        if not frame.empty and _before_open():
+            logger.warning(
+                "[DATA] stage=security_classification_recovery status=OK source=late_capture date=%s from=%s",
+                day.date().isoformat(),
+                day.date().isoformat(),
+            )
+            return frame, "late_capture"
+    earlier_dates = dates[dates < day]
+    if not earlier_dates.empty:
+        latest = earlier_dates.max()
+        # A date present both on disk and in this run keeps the freshly resolved row.
+        carried = panel[dates == latest].drop_duplicates("symbol", keep="last").copy()
+        carried["date"] = day
+        logger.warning(
+            "[DATA] stage=security_classification_recovery status=OK source=carried date=%s from=%s",
+            day.date().isoformat(),
+            pd.Timestamp(latest).date().isoformat(),
+        )
+        return carried.reset_index(drop=True), "carried"
+    return pd.DataFrame(columns=list(SECURITY_CLASSIFICATION_COLUMNS)), "missing"
+
+
 def run_security_classification_ingest(
     trade_dates: Sequence[pd.Timestamp],
     *,
@@ -216,18 +304,22 @@ def run_security_classification_ingest(
     )
     frames: list[pd.DataFrame] = []
     krx_dates: list[pd.Timestamp] = []
-    run_day = pd.Timestamp.now(tz="Asia/Seoul").tz_localize(None).date()
+    run_day = _kst_now().date()
     for d in dates:
         if broker_source_active(d.date(), run_day):
             frame = classification_from_broker(d)
             source = "broker"
+            if frame.empty:
+                frame, source = classification_recovery(d, run_day=pd.Timestamp(run_day), path=out_path, resolved=frames)
+        elif run_day > BROKER_KRX_VALIDATION_UNTIL:
+            frame, source = classification_recovery(d, run_day=pd.Timestamp(run_day), path=out_path, resolved=frames)
         else:
             frame = fetch_security_classification(d, cfg)
             source = "krx"
             krx_dates.append(d)
         logger.info("[DATA] stage=security_classification_source date=%s source=%s", d.date(), source)
         if frame.empty:
-            raise RuntimeError(f"{source} classification missing for price-confirmed date {d.date()}")
+            raise RuntimeError(f"classification missing for price-confirmed date {d.date()} (source={source})")
         frames.append(frame)
     batch = pd.concat(frames, ignore_index=True)
     section = batch["section_type"].astype(str)

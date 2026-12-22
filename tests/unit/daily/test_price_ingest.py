@@ -2197,6 +2197,14 @@ def test_broker_rows_absent_is_unpublished(monkeypatch, tmp_path) -> None:
     _validation("2026-09-07", "PASS")
     mod, days, calls = _orchestrate_fakes(monkeypatch, {"2026-09-08"})
     monkeypatch.setattr(mod, "resolve_session_day", _standard_session_day)
+    # Given: KIS recovery is attempted for the missing past day but also has no bars
+    recovered: list[pd.Timestamp] = []
+
+    async def _no_bars(**kwargs):
+        recovered.append(kwargs["trade_date"])
+        return pd.DataFrame(columns=list(mod.KRX_ROW_COLUMNS))
+
+    monkeypatch.setattr(mod, "recover_daily_rows", _no_bars)
     path = tmp_path / "ph.parquet"
     _write_panel(path, _panel_rows("000001", [days["2026-09-07"]], [10000.0], volume=1000.0))
     outcomes: list[tuple[str, dict]] = []
@@ -2205,8 +2213,9 @@ def test_broker_rows_absent_is_unpublished(monkeypatch, tmp_path) -> None:
     early = asyncio.run(mod.run_price_ingest(today=pd.Timestamp("2026-09-11 10:00"), path=path, krx_cfg=object(), kis=FakeKis(), kiwoom=FakeKiwoom(), on_outcome=lambda o, **kw: outcomes.append((o, kw))))
     late = asyncio.run(mod.run_price_ingest(today=pd.Timestamp("2026-09-11 12:00"), path=path, krx_cfg=object(), kis=FakeKis(), kiwoom=FakeKiwoom(), on_outcome=lambda o, **kw: outcomes.append((o, kw))))
 
-    # Then: no KRX call, nothing appended, and the stale semantics are unchanged
+    # Then: no KRX call, recovery attempted for the missing day, nothing appended, stale semantics unchanged
     assert calls == []
+    assert recovered and recovered[0] == pd.Timestamp("2026-09-08")
     assert early.ingested_dates == [] and late.ingested_dates == []
     assert late.stale_panel is True
     assert outcomes[-1][0] == "DEGRADED" and outcomes[-1][1]["reason"] == "stale_panel"
@@ -2376,3 +2385,131 @@ def test_merge_and_adjust_marks_only_new_date_symbol_pairs() -> None:
     assert flags.loc[("A", d[3])]
     assert not flags.loc["B"].any()
     assert flags.loc[("A", d[0])]
+
+
+def _recovery_rows(day: str) -> pd.DataFrame:
+    import src.daily.price_ingest as mod
+
+    return pd.DataFrame(
+        [{"date": pd.Timestamp(day), "symbol": "005930", "open": 1.0, "high": 1.0, "low": 1.0, "close": 1.0,
+          "prev_close": 1.0, "volume": 1.0, "trade_value_100m": 1.0, "market_cap_100m": 1.0, "market": "KOSPI"}],
+        columns=list(mod.KRX_ROW_COLUMNS),
+    )
+
+
+def _recovery_fakes(monkeypatch, mod, *, broker_active: bool, broker_rows: pd.DataFrame | None = None):
+    calls: dict[str, list] = {"recover": [], "krx": []}
+
+    async def _recover(**kwargs):
+        calls["recover"].append(kwargs["trade_date"])
+        return _recovery_rows(kwargs["trade_date"].strftime("%Y-%m-%d"))
+
+    def _krx(trade_date, cfg, *, on_page=None):
+        calls["krx"].append(pd.Timestamp(trade_date).strftime("%Y-%m-%d"))
+        return _recovery_rows(pd.Timestamp(trade_date).strftime("%Y-%m-%d"))
+
+    monkeypatch.setattr(mod, "recover_daily_rows", _recover)
+    monkeypatch.setattr(mod, "fetch_krx_daily", _krx)
+    monkeypatch.setattr(mod, "broker_source_active", lambda d, r: broker_active)
+    empty = pd.DataFrame(columns=list(mod.KRX_ROW_COLUMNS))
+    monkeypatch.setattr(mod, "load_broker_rows", lambda d: (empty if broker_rows is None else broker_rows, {"absent": 1}))
+    return calls
+
+
+def _run_rows_or_recovery(mod, trade: str, run: str, prior: pd.DataFrame):
+    return asyncio.run(
+        mod._rows_or_recovery(
+            pd.Timestamp(trade), pd.Timestamp(run), object(), lambda *a: None,
+            kis=object(), session=object(), get_ls=lambda: object(), prior=prior,
+        )
+    )
+
+
+def test_after_cutoff_old_tail_never_calls_krx(monkeypatch) -> None:
+    import src.daily.price_ingest as mod
+
+    # Given: run day after the validation period and a stale tail before the broker start date
+    calls = _recovery_fakes(monkeypatch, mod, broker_active=False)
+    # When
+    rows, source = _run_rows_or_recovery(mod, "2026-12-10", "2027-01-04", _recovery_rows("2026-12-09"))
+    # Then: recovered from KIS, KRX untouched
+    assert source == "kis_recovery"
+    assert calls["krx"] == []
+    assert calls["recover"] == [pd.Timestamp("2026-12-10")]
+    assert len(rows) == 1
+
+
+def test_missed_broker_day_recovers_past_day(monkeypatch) -> None:
+    import src.daily.price_ingest as mod
+
+    calls = _recovery_fakes(monkeypatch, mod, broker_active=True)
+    rows, source = _run_rows_or_recovery(mod, "2026-12-22", "2026-12-23", _recovery_rows("2026-12-21"))
+    assert source == "kis_recovery"
+    assert calls["krx"] == []
+    assert calls["recover"] == [pd.Timestamp("2026-12-22")]
+
+
+def test_partial_broker_capture_recovers(monkeypatch) -> None:
+    import src.daily.price_ingest as mod
+
+    # Given: broker rows cover 1 of 2 prior symbols (below the 0.97 floor)
+    prior = pd.concat([_recovery_rows("2026-12-21"), _recovery_rows("2026-12-21").assign(symbol="000660")])
+    partial = _recovery_rows("2026-12-22")
+    calls = _recovery_fakes(monkeypatch, mod, broker_active=True, broker_rows=partial)
+    rows, source = _run_rows_or_recovery(mod, "2026-12-22", "2026-12-23", prior)
+    assert source == "kis_recovery"
+    assert calls["recover"] == [pd.Timestamp("2026-12-22")]
+
+
+def test_today_missing_broker_keeps_empty_result(monkeypatch) -> None:
+    import src.daily.price_ingest as mod
+
+    calls = _recovery_fakes(monkeypatch, mod, broker_active=True)
+    rows, source = _run_rows_or_recovery(mod, "2026-12-23", "2026-12-23", _recovery_rows("2026-12-22"))
+    assert source == "broker"
+    assert rows.empty
+    assert calls["recover"] == []
+
+
+def test_december_validation_fallback_uses_krx(monkeypatch) -> None:
+    import src.daily.price_ingest as mod
+
+    # Given: run day inside the validation period and a fallback verdict (broker not active)
+    calls = _recovery_fakes(monkeypatch, mod, broker_active=False)
+    rows, source = _run_rows_or_recovery(mod, "2026-12-23", "2026-12-23", _recovery_rows("2026-12-22"))
+    assert source == "krx"
+    assert calls["krx"] == ["2026-12-23"]
+    assert calls["recover"] == []
+
+
+@pytest.mark.usefixtures("_broker_from_september")
+def test_missed_day_recovers_and_later_days_continue(monkeypatch, tmp_path) -> None:
+    # Given: validation passed; 09-08 has no broker capture, 09-09 and 09-10 do
+    import src.daily.price_ingest as mod
+
+    _validation("2026-09-07", "PASS")
+    for iso, close in (("2026-09-09", 10200.0), ("2026-09-10", 10300.0)):
+        _broker_day(iso, [("000001", close, close - 100.0, 1200.0)])
+    _mod, days, calls = _orchestrate_fakes(monkeypatch, set())
+    path = tmp_path / "ph.parquet"
+    _write_panel(path, _panel_rows("000001", [days["2026-09-07"]], [10000.0], volume=1000.0))
+    recovered: list[pd.Timestamp] = []
+
+    async def _kis_day(**kwargs):
+        recovered.append(kwargs["trade_date"])
+        return pd.DataFrame([{
+            "date": kwargs["trade_date"], "symbol": "000001", "open": 10100.0, "high": 10100.0, "low": 10100.0,
+            "close": 10100.0, "prev_close": 10000.0, "volume": 1200.0, "trade_value_100m": 50.0,
+            "market_cap_100m": 1000.0, "market": "KOSPI",
+        }], columns=list(mod.KRX_ROW_COLUMNS))
+
+    monkeypatch.setattr(mod, "recover_daily_rows", _kis_day)
+
+    # When
+    report = asyncio.run(mod.run_price_ingest(today=pd.Timestamp("2026-09-11"), path=path, krx_cfg=object(), kis=FakeKis(), kiwoom=FakeKiwoom(), ls=object()))
+
+    # Then: the missed day is recovered from KIS, later days stay on the broker, KRX is never called
+    assert calls == []
+    assert recovered == [pd.Timestamp("2026-09-08")]
+    assert report.ingested_dates == ["2026-09-08", "2026-09-09", "2026-09-10"]
+    assert report.sources == {"2026-09-08": "kis_recovery", "2026-09-09": "broker", "2026-09-10": "broker"}

@@ -817,6 +817,32 @@ class KisApiClient:
             self._market_div_cache[stock_code] = used_market_div
         return res
 
+    async def get_unadjusted_daily_bar(self, session: aiohttp.ClientSession, stock_code: str, day: str) -> dict[str, Any]:
+        """원주가 일봉 1건 조회 (FHKST03010100, 시장 구분 J 고정).
+
+        Fallback and the market-division cache are bypassed: another division returns NXT or combined volume.
+
+        Args:
+            session: aiohttp ClientSession.
+            stock_code: 종목코드 (6자리).
+            day: 조회일자 (YYYYMMDD), used as both period bounds.
+
+        Returns:
+            The vendor JSON body unchanged, including non-"0" rt_cd bodies.
+        """
+        url = f"{self.base_url}/uapi/domestic-stock/v1/quotations/inquire-daily-itemchartprice"
+        params = {
+            "fid_cond_mrkt_div_code": "J",
+            "fid_input_iscd": stock_code,
+            "fid_input_date_1": day,
+            "fid_input_date_2": day,
+            "fid_period_div_code": "D",
+            "fid_org_adj_prc": "1",
+        }
+        return await self._handle_request(
+            session.get, url, headers=self._get_headers("FHKST03010100"), params=params
+        )
+
     @staticmethod
     def _decrement_hour_one_second(hour_str: str) -> str:
         s = str(hour_str or "").strip()

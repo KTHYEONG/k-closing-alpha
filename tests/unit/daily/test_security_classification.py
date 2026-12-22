@@ -421,3 +421,189 @@ def test_active_date_uses_broker_no_krx(monkeypatch, tmp_path, isolated_history)
     assert out["n_fetched"] == 3
     stored = pd.read_parquet(target).set_index("symbol")
     assert bool(stored.loc["005930", "is_screenable"]) is True
+
+
+def _kst(mod, iso_stamp: str):
+    return pd.Timestamp(iso_stamp)
+
+
+def _carry_panel(path, rows: list[tuple[str, str, bool]]) -> None:
+    frame = pd.DataFrame([{
+        "date": pd.Timestamp(d), "symbol": sym, "security_group": "주권", "security_kind": "보통주",
+        "section_type": "", "is_screenable": ok,
+    } for d, sym, ok in rows])
+    frame.to_parquet(path, index=False)
+
+
+def test_missed_previous_day_uses_late_capture(monkeypatch, tmp_path, isolated_history):
+    import src.daily.security_classification as mod
+
+    # Given: run day 2026-12-23 before the open; 12-22 is the previous session and has no broker snapshot
+    monkeypatch.setattr(mod, "_kst_now", lambda: pd.Timestamp("2026-12-23 08:30"))
+    captured: list = []
+
+    async def _capture(*, now=None, ls=None, on_outcome=None):
+        captured.append(now)
+        return 0
+
+    monkeypatch.setattr(mod, "run_broker_classification", _capture)
+    frame = pd.DataFrame([{
+        "date": pd.Timestamp("2026-12-22"), "symbol": "A", "security_group": "주권", "security_kind": "보통주",
+        "section_type": "", "is_screenable": True,
+    }])
+    monkeypatch.setattr(mod, "classification_from_broker", lambda d: frame.copy() if d == pd.Timestamp("2026-12-22") else pd.DataFrame(columns=frame.columns))
+
+    # When
+    out, source = mod.classification_recovery(pd.Timestamp("2026-12-22"), run_day=pd.Timestamp("2026-12-23"), path=tmp_path / "missing.parquet")
+
+    # Then: the 18:45 KST snapshot of the missed day is captured once and used
+    assert source == "late_capture"
+    assert len(captured) == 1
+    assert captured[0].astimezone(mod.SEOUL).replace(tzinfo=None) == pd.Timestamp("2026-12-22 18:45")
+    assert out["symbol"].tolist() == ["A"]
+
+
+def test_after_open_uses_carry(monkeypatch, tmp_path, isolated_history):
+    import src.daily.security_classification as mod
+
+    # Given: run day after the open; the late capture must not run
+    monkeypatch.setattr(mod, "_kst_now", lambda: pd.Timestamp("2026-12-23 10:00"))
+
+    async def _capture(**_kw):
+        raise AssertionError("late capture must not run after the open")
+
+    monkeypatch.setattr(mod, "run_broker_classification", _capture)
+    path = tmp_path / "sc.parquet"
+    _carry_panel(path, [("2026-12-21", "A", True), ("2026-12-21", "B", False)])
+
+    out, source = mod.classification_recovery(pd.Timestamp("2026-12-22"), run_day=pd.Timestamp("2026-12-23"), path=path)
+
+    assert source == "carried"
+    assert sorted(out["symbol"]) == ["A", "B"]
+    assert (out["date"] == pd.Timestamp("2026-12-22")).all()
+
+
+def test_carry_never_uses_later_date(monkeypatch, tmp_path, isolated_history):
+    import src.daily.security_classification as mod
+
+    monkeypatch.setattr(mod, "_kst_now", lambda: pd.Timestamp("2026-12-23 10:00"))
+    path = tmp_path / "sc.parquet"
+    _carry_panel(path, [("2026-12-21", "A", True), ("2026-12-23", "A", False)])
+
+    out, source = mod.classification_recovery(pd.Timestamp("2026-12-22"), run_day=pd.Timestamp("2026-12-23"), path=path)
+
+    assert source == "carried"
+    assert out["is_screenable"].tolist() == [True]
+    assert out["date"].iloc[0] == pd.Timestamp("2026-12-22")
+
+
+def test_nothing_to_carry_raises(monkeypatch, tmp_path, isolated_history):
+    import src.daily.security_classification as mod
+
+    monkeypatch.setattr(mod, "_kst_now", lambda: pd.Timestamp("2026-12-23 10:00"))
+    out, source = mod.classification_recovery(pd.Timestamp("2026-12-22"), run_day=pd.Timestamp("2026-12-23"), path=tmp_path / "none.parquet")
+    assert source == "missing" and out.empty
+
+    # Given: after the validation period, so the ingest must not fall back to KRX
+    monkeypatch.setattr(mod, "_kst_now", lambda: pd.Timestamp("2027-01-04 10:00"))
+    monkeypatch.setattr(mod, "fetch_security_classification", lambda *a, **k: pytest.fail("KRX must not be called"))
+    with pytest.raises(RuntimeError, match="2026-12-22"):
+        run_security_classification_ingest([pd.Timestamp("2026-12-22")], path=tmp_path / "none.parquet", krx_cfg=_cfg())
+
+
+def test_after_cutoff_never_calls_krx(monkeypatch, tmp_path, isolated_history):
+    import src.daily.security_classification as mod
+
+    # Given: run day 2027-01-04 (after validation) and a stale date before the broker start date
+    monkeypatch.setattr(mod, "_kst_now", lambda: pd.Timestamp("2027-01-04 10:00"))
+    monkeypatch.setattr(mod, "fetch_security_classification", lambda *a, **k: pytest.fail("KRX must not be called"))
+    path = tmp_path / "sc.parquet"
+    _carry_panel(path, [("2026-12-09", "A", True)])
+
+    counters = run_security_classification_ingest([pd.Timestamp("2026-12-10")], path=path, krx_cfg=_cfg())
+
+    assert counters["n_written"] == 1
+    stored = pd.read_parquet(path)
+    assert set(stored.loc[stored["date"] == pd.Timestamp("2026-12-10"), "symbol"]) == {"A"}
+
+
+@pytest.mark.parametrize("failure", ["rc", "oserror"])
+def test_failed_late_capture_falls_back_to_carry(monkeypatch, tmp_path, isolated_history, failure):
+    import src.daily.security_classification as mod
+
+    monkeypatch.setattr(mod, "_kst_now", lambda: pd.Timestamp("2026-12-23 08:30"))
+
+    async def _capture(**_kw):
+        if failure == "oserror":
+            raise OSError("capture root unavailable")
+        return 1
+
+    monkeypatch.setattr(mod, "run_broker_classification", _capture)
+    path = tmp_path / "sc.parquet"
+    _carry_panel(path, [("2026-12-21", "A", True)])
+
+    out, source = mod.classification_recovery(pd.Timestamp("2026-12-22"), run_day=pd.Timestamp("2026-12-23"), path=path)
+
+    assert source == "carried"
+    assert out["symbol"].tolist() == ["A"]
+
+
+def test_stored_rows_of_the_date_win(monkeypatch, tmp_path, isolated_history):
+    import src.daily.security_classification as mod
+
+    # Given: the date itself is already classified as not screenable, the day before as screenable
+    monkeypatch.setattr(mod, "_kst_now", lambda: pd.Timestamp("2026-12-23 08:30"))
+
+    async def _capture(**_kw):
+        raise AssertionError("a stored date must not be captured again")
+
+    monkeypatch.setattr(mod, "run_broker_classification", _capture)
+    path = tmp_path / "sc.parquet"
+    _carry_panel(path, [("2026-12-21", "A", True), ("2026-12-22", "A", False)])
+
+    out, source = mod.classification_recovery(pd.Timestamp("2026-12-22"), run_day=pd.Timestamp("2026-12-23"), path=path)
+
+    assert source == "stored"
+    assert out["is_screenable"].tolist() == [False]
+
+
+def test_carry_uses_dates_resolved_in_the_same_run(monkeypatch, tmp_path, isolated_history):
+    import src.daily.security_classification as mod
+
+    # Given: 12-21 has a broker snapshot with a new designation, 12-22 has none, disk only knows 12-18
+    monkeypatch.setattr(mod, "_kst_now", lambda: pd.Timestamp("2026-12-24 10:00"))
+    monkeypatch.setattr(mod, "broker_source_active", lambda d, r: True)
+    path = tmp_path / "sc.parquet"
+    _carry_panel(path, [("2026-12-18", "A", True)])
+    monday = pd.read_parquet(path).assign(date=pd.Timestamp("2026-12-21"), is_screenable=False)
+    monkeypatch.setattr(
+        mod, "classification_from_broker", lambda d: monday.copy() if d == pd.Timestamp("2026-12-21") else monday.iloc[0:0]
+    )
+
+    run_security_classification_ingest([pd.Timestamp("2026-12-21"), pd.Timestamp("2026-12-22")], path=path, krx_cfg=_cfg())
+
+    stored = pd.read_parquet(path).set_index("date")["is_screenable"]
+    assert not stored.loc[pd.Timestamp("2026-12-22")]
+
+
+def test_capture_finishing_after_open_is_not_used(monkeypatch, tmp_path, isolated_history):
+    import src.daily.security_classification as mod
+
+    # Given: the capture starts at 08:59 and completes after the open
+    clock = {"now": pd.Timestamp("2026-12-23 08:59")}
+    monkeypatch.setattr(mod, "_kst_now", lambda: clock["now"])
+    path = tmp_path / "sc.parquet"
+    _carry_panel(path, [("2026-12-21", "A", True)])
+
+    async def _capture(**_kw):
+        clock["now"] = pd.Timestamp("2026-12-23 09:01")
+        return 0
+
+    monkeypatch.setattr(mod, "run_broker_classification", _capture)
+    late = pd.read_parquet(path).assign(date=pd.Timestamp("2026-12-22"), is_screenable=False)
+    monkeypatch.setattr(mod, "classification_from_broker", lambda d: late.copy())
+
+    out, source = mod.classification_recovery(pd.Timestamp("2026-12-22"), run_day=pd.Timestamp("2026-12-23"), path=path)
+
+    assert source == "carried"
+    assert out["is_screenable"].tolist() == [True]

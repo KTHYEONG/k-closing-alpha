@@ -35,8 +35,10 @@ from src.backfill.altdata.krx_api import (
     KRX_ENDPOINT_STK_DAILY,
     fetch_krx_openapi_day_strict,
 )
+from src.config.broker_source import BROKER_KRX_VALIDATION_UNTIL
 from src.config.market_session import MAX_PREV_TRADING_DAY_LOOKBACK, PRICE_INGEST_STALE_ALERT_FROM_HHMMSS
 from src.daily.broker_rows import broker_source_active, load_broker_rows
+from src.daily.price_recovery import recover_daily_rows
 from src.data.capture_contracts import (
     BrokerPayload,
     CaptureContext,
@@ -1114,6 +1116,52 @@ def _rows_for_date(
     return rows, source
 
 
+def _previous_session(trading: list[pd.Timestamp], day: pd.Timestamp) -> pd.Timestamp | None:
+    earlier = [t for t in trading if t < day]
+    return max(earlier) if earlier else None
+
+
+async def _rows_or_recovery(
+    trade_date: pd.Timestamp,
+    run_day: pd.Timestamp,
+    cfg: AltDataFetchConfig,
+    observer: PageObserver,
+    *,
+    kis: Any,
+    session: aiohttp.ClientSession,
+    get_ls: Callable[[], Any],
+    prior: pd.DataFrame,
+) -> tuple[pd.DataFrame, str]:
+    """Return one day's rows; rebuild from KIS when the broker capture is missing or KRX is switched off.
+
+    KRX is never called once the validation period has ended, so a missed capture cannot reach it.
+    """
+    day = pd.Timestamp(trade_date).normalize()
+    past = day < run_day
+    krx_off = run_day.date() > BROKER_KRX_VALIDATION_UNTIL
+
+    async def _recover() -> tuple[pd.DataFrame, str]:
+        rows = await recover_daily_rows(
+            kis=kis,
+            ls=get_ls(),
+            session=session,
+            trade_date=day,
+            prior=prior,
+        )
+        return rows, "kis_recovery"
+
+    if krx_off and not broker_source_active(day.date(), run_day.date()):
+        return await _recover()
+    rows, source = _rows_for_date(day, run_day, cfg, observer)
+    if source == "broker" and past:
+        partial = len(prior) > 0 and len(rows) < MIN_DAILY_ROW_RATIO * len(prior)
+        if rows.empty or partial:
+            reason = "broker_capture_missing" if rows.empty else "broker_capture_partial"
+            logger.warning("[DATA] stage=price_ingest status=RECOVERING reason=%s date=%s", reason, day.date())
+            return await _recover()
+    return rows, source
+
+
 async def run_price_ingest(
     *,
     today: pd.Timestamp | None = None,
@@ -1122,6 +1170,7 @@ async def run_price_ingest(
     kis: Any | None = None,
     kiwoom: Any | None = None,
     toss: Any | None = None,
+    ls: Any | None = None,
     on_outcome: Callable[..., Any] | None = None,
 ) -> IngestReport:
     """Ingest every newly published trading day plus stale tails, then rewrite index columns.
@@ -1137,6 +1186,7 @@ async def run_price_ingest(
         kis: KIS client; None builds the configured KisApiClient.
         kiwoom: Kiwoom client for the investor-flow fallback; None builds one.
         toss: Toss client for the program-flow fallback; None builds one.
+        ls: LS client for the KIS recovery universe; None builds one only when a recovery runs.
         on_outcome: Run outcome recorder.
 
     Returns:
@@ -1171,6 +1221,15 @@ async def run_price_ingest(
         from src.api.toss.client import TossApiClient
 
         toss = TossApiClient()
+
+    def _get_ls() -> Any:
+        nonlocal ls
+        if ls is None:
+            from src.api.ls.client import LsApiClient
+
+            ls = LsApiClient()
+        return ls
+
     with store_write_lock(out_path, purpose="price-history", timeout_seconds=PRICE_HISTORY_LOCK_TIMEOUT_SECONDS):
         panel = pd.read_parquet(out_path)
         panel["symbol"] = panel["symbol"].astype(str)
@@ -1190,7 +1249,16 @@ async def run_price_ingest(
                 krx_cfg = cfg
                 observer = _price_page_observer(store, pd.Timestamp(trade_date).normalize().date(), run_id)
                 try:
-                    rows, source = _rows_for_date(trade_date, run_day, krx_cfg, observer)
+                    rows, source = await _rows_or_recovery(
+                        trade_date,
+                        run_day,
+                        krx_cfg,
+                        observer,
+                        kis=kis,
+                        session=session,
+                        get_ls=_get_ls,
+                        prior=prior,
+                    )
                 except KrxIntegrityError:
                     raise
                 except RuntimeError as exc:
@@ -1223,7 +1291,22 @@ async def run_price_ingest(
                     trade_date = d
                     krx_cfg = cfg
                     observer = _price_page_observer(store, pd.Timestamp(trade_date).normalize().date(), run_id)
-                    rows, source = _rows_for_date(trade_date, run_day, krx_cfg, observer)
+                    prev_session = _previous_session(trading, d)
+                    stored_prior = (
+                        panel[pd.to_datetime(panel["date"]).dt.normalize() == prev_session]
+                        if prev_session is not None
+                        else panel.iloc[0:0]
+                    )
+                    rows, source = await _rows_or_recovery(
+                        trade_date,
+                        run_day,
+                        krx_cfg,
+                        observer,
+                        kis=kis,
+                        session=session,
+                        get_ls=_get_ls,
+                        prior=stored_prior,
+                    )
                     if rows.empty:
                         raise RuntimeError(f"{source} source returned no rows for past trading day {d.date()}")
                     fetched[d] = rows
