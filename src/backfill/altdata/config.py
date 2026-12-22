@@ -91,7 +91,7 @@ class AltDataFetchConfig:
     start: pd.Timestamp
     end: pd.Timestamp
     out_dir: Path
-    sources: tuple[str, ...] = ("shorting", "derivatives_basis", "disclosure", "credit_balance", "program_trade_daily")
+    sources: tuple[str, ...] = ("shorting", "disclosure", "credit_balance", "program_trade_daily")
     markets: tuple[str, ...] = ("KOSPI", "KOSDAQ")
     universe_symbols: frozenset[str] | None = None
     dart_requests_per_sec: float = 8.0

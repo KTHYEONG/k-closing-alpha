@@ -114,13 +114,13 @@ async def trading_day_or_calendar(oracle: Awaitable[bool], session_kind: Session
 
 
 async def resolve_prev_trading_day_kis(client: Any, session: Any, decision_date: pd.Timestamp, *, krx_is_trading_day: Callable[[pd.Timestamp], bool] | None = None, max_lookback_days: int = MAX_PREV_TRADING_DAY_LOOKBACK) -> pd.Timestamp:
-    """Resolve the previous trading day via KIS first, KRX fallback per date.
+    """Resolve the previous trading day via KIS first, failing closed unless an override is given.
 
     Args:
         client: KIS API client.
         session: HTTP session.
         decision_date: Decision date (time component ignored).
-        krx_is_trading_day: KRX oracle override (tests); None selects is_krx_trading_day.
+        krx_is_trading_day: Optional fallback oracle override (tests); None fails closed on KIS failure.
         max_lookback_days: Calendar-day search bound.
 
     Returns:
@@ -138,11 +138,19 @@ async def resolve_prev_trading_day_kis(client: Any, session: Any, decision_date:
         try:
             is_open = await is_kis_trading_day(client, session, cand)
         except RuntimeError as exc:
-            logger.warning("[DATA] stage=prev_trading_day vendor=kis status=FAILED date=%s reason=%s fallback=krx", cand.date(), exc)
-            oracle = krx_is_trading_day
-            if oracle is None:
-                oracle = is_krx_trading_day
-            is_open = await asyncio.to_thread(oracle, cand)
+            if krx_is_trading_day is None:
+                logger.warning(
+                    "[DATA] stage=prev_trading_day vendor=kis status=FAILED date=%s reason=%s fallback=none",
+                    cand.date(),
+                    exc,
+                )
+                raise
+            logger.warning(
+                "[DATA] stage=prev_trading_day vendor=kis status=FAILED date=%s reason=%s fallback=override",
+                cand.date(),
+                exc,
+            )
+            is_open = await asyncio.to_thread(krx_is_trading_day, cand)
         if is_open:
             return cand
     raise ValueError(f"no trading day within {int(max_lookback_days)} days before {d.date()}")

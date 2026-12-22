@@ -367,7 +367,7 @@ def load_serving_price_history(
     Args:
         decision_date: Decision date; rows on or after it are excluded.
         path: Parquet path; None selects settings.PRICE_HISTORY_PARQUET_PATH.
-        is_trading_day: Trading-day oracle; None selects is_krx_trading_day,
+        is_trading_day: Trading-day oracle; None selects is_kis_trading_day_sync,
             whose network failures propagate unchanged.
         columns: Columns to read; must include date, which the window filter and freshness check use.
 
@@ -385,9 +385,12 @@ def load_serving_price_history(
     if not src_path.exists():
         raise FileNotFoundError(f"price_history not found: {src_path}")
     if is_trading_day is None:
-        from src.data.trading_calendar import is_krx_trading_day
+        from src.data.trading_calendar import is_kis_trading_day_sync
 
-        is_trading_day = is_krx_trading_day
+        def _default_oracle(day: pd.Timestamp) -> bool:
+            return is_kis_trading_day_sync(pd.Timestamp(day).strftime("%Y-%m-%d"))
+
+        is_trading_day = _default_oracle
     d = pd.Timestamp(decision_date).normalize()
     start = d - pd.Timedelta(days=HISTORY_LOOKBACK_CALENDAR_DAYS)
     # 열 가지치기 + 날짜 조건 푸시다운으로 546만행 전체 적재 회피

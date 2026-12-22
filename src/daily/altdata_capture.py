@@ -19,11 +19,13 @@ from src.backfill.altdata.config import AltDataFetchConfig, is_krx_short_code
 from src.backfill.altdata.dart_keys import resolve_dart_key_pool
 from src.backfill.altdata.runner import run_altdata_backfill
 from src.config.collection import CollectionSettings
-from src.daily.price_ingest import fetch_krx_daily
+from src.daily.broker_classification import BROKER_CLASSIFICATION_DATASET
+from src.daily.broker_panel import BROKER_PANEL_DATASET
 from src.data.altdata_health import AltdataVerdict, altdata_verdict
 from src.data.capture_contracts import SEOUL, CaptureManifest, CaptureStatus
 from src.data.capture_store import CaptureStore
 from src.data.capture_store import resolve_capture_root as _capture_root
+from src.data.research_store import read_research_partition, research_partition_path
 from src.data.session_calendar import SessionKind, resolve_session_day
 from src.data.trading_calendar import is_kis_trading_day_sync
 from src.tools.run_outcome import RUN_OUTCOME_SKIPPED, record_run_outcome
@@ -57,34 +59,76 @@ def _extra_altdata_client_kwargs(profile: CollectionSettings, env: Mapping[str, 
 _UNIVERSE_LOOKBACK_DAYS: int = 7
 
 
-def _krx_listed_universe(window_end: pd.Timestamp, cfg: AltDataFetchConfig) -> frozenset[str] | None:
-    """Fetch the most recently published full KRX-listed symbol set (no screen/trade bias).
+def _read_broker_partition_symbols(dataset: str, day_iso: str) -> list[str] | None:
+    """Return raw symbol strings from one local broker research partition, or None when absent/empty."""
+    path = research_partition_path(dataset, day_iso)
+    if not path.exists():
+        return None
+    frame = read_research_partition(dataset, day_iso)
+    if frame.empty or "symbol" not in frame.columns:
+        return None
+    return [str(s).strip() for s in frame["symbol"].astype(str).tolist()]
 
-    KRX's daily open API publishes a trading date's rows with a settlement lag
-    (same-day queries for the run date itself observably return zero rows), so
-    this walks back from window_end until a published day is found. Returns
-    None only after exhausting the lookback (e.g. a multi-day holiday cluster),
-    leaving the caller's symbol-scoped panels to skip that date.
+
+def _read_price_history_symbols(window_end: pd.Timestamp) -> list[str] | None:
+    """Return raw symbol strings from the latest local price_history date <= window_end, or None."""
+    panel_path = Path(settings.PRICE_HISTORY_PARQUET_PATH)
+    if not panel_path.exists():
+        return None
+    end_ts = pd.Timestamp(window_end).normalize()
+    frame = pd.read_parquet(panel_path, columns=["date", "symbol"], filters=[("date", "<=", end_ts)])
+    if frame.empty:
+        return None
+    latest = pd.to_datetime(frame["date"]).max()
+    sub = frame[pd.to_datetime(frame["date"]) == latest]
+    return [str(s).strip() for s in sub["symbol"].astype(str).tolist()]
+
+
+def _filter_short_codes(raw_symbols: Sequence[str]) -> tuple[frozenset[str], int]:
+    """Filter raw symbols to KRX 6-character short codes and count dropped entries."""
+    symbols = {s for s in raw_symbols if is_krx_short_code(s)}
+    dropped = sum(1 for s in raw_symbols if s not in symbols)
+    return frozenset(symbols), dropped
+
+
+def _krx_listed_universe(window_end: pd.Timestamp, cfg: AltDataFetchConfig) -> frozenset[str] | None:
+    """Resolve the most recently captured full listed symbol set from local broker stores.
+
+    Checks local ``broker_classification`` then ``broker_panel`` partitions walking back up to
+    ``_UNIVERSE_LOOKBACK_DAYS`` days from ``window_end``; falls back to the latest date in local
+    ``price_history`` only when no broker partition exists in that window. Makes zero network or
+    KRX Open API calls.
 
     ETN/ELW/non-short-code forms are dropped: only KRX 6-character short
     codes (numeric "005930" and alphanumeric new listings "0013V0" alike)
-    pass AltDataFetchConfig.universe_symbols validation. Prefixed ("A005930"),
-    5/7-character and ETN "Q..." codes are still rejected; these alt-data
-    endpoints are scoped to common stock, not derivative/ETN listings.
+    pass AltDataFetchConfig.universe_symbols validation.
     """
+    _ = cfg
     dropped_total = 0
     for offset in range(_UNIVERSE_LOOKBACK_DAYS):
-        candidate = window_end - pd.Timedelta(days=offset)
-        frame = fetch_krx_daily(candidate, cfg)
-        if frame.empty:
-            continue
-        stripped = [s.strip() for s in frame["symbol"].astype(str).tolist()]
-        symbols = {s for s in stripped if is_krx_short_code(s)}
-        dropped_total += sum(1 for s in stripped if s not in symbols)
+        candidate = (pd.Timestamp(window_end).normalize() - pd.Timedelta(days=offset)).date().isoformat()
+        for dataset in (BROKER_CLASSIFICATION_DATASET, BROKER_PANEL_DATASET):
+            raw_symbols = _read_broker_partition_symbols(dataset, candidate)
+            if raw_symbols is None:
+                continue
+            symbols, dropped = _filter_short_codes(raw_symbols)
+            dropped_total += dropped
+            if symbols:
+                logger.debug(
+                    "[DATA] stage=altdata_universe source=%s date=%s dropped=%d",
+                    dataset,
+                    candidate,
+                    dropped_total,
+                )
+                return symbols
+    fallback = _read_price_history_symbols(window_end)
+    if fallback is not None:
+        symbols, dropped = _filter_short_codes(fallback)
+        dropped_total += dropped
         if symbols:
-            logger.debug("[DATA] stage=altdata_universe dropped=%d", dropped_total)
-            return frozenset(symbols)
-    logger.debug("[DATA] stage=altdata_universe dropped=%d", dropped_total)
+            logger.debug("[DATA] stage=altdata_universe source=price_history dropped=%d", dropped_total)
+            return symbols
+    logger.debug("[DATA] stage=altdata_universe source=none dropped=%d", dropped_total)
     return None
 
 

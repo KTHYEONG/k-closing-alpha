@@ -166,9 +166,10 @@ def test_unused_pykrx_collectors_are_deleted_and_unwired(tmp_path) -> None:
     assert "fundamental" not in cfg.sources
     assert "investor_detail" not in cfg.sources
 
-    # And: 살아있는 패널은 그대로 유지된다
+    # And: 살아있는 패널은 그대로 유지된다 (derivatives_basis는 기본 sources에서만 제외)
     for kept in ("shorting", "derivatives_basis", "credit_balance", "program_trade_daily", "disclosure"):
         assert kept in _ALTDATA_PANELS
+    assert "derivatives_basis" not in cfg.sources
 
     # And: 러너가 삭제된 수집기를 더 이상 재수출하지 않는다
     runner = importlib.import_module("src.backfill.altdata.runner")

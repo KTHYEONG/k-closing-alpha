@@ -48,22 +48,36 @@ def test_main_runs_configured_capture_and_reports_manifest_status(tmp_path, monk
     assert captured["trading_day"].isoformat() == "2026-09-18"
 
 
-def test_krx_listed_universe_returns_none_on_holiday(tmp_path, monkeypatch) -> None:
-    """비거래일(양쪽 시장 0행)에는 유니버스를 조작하지 않고 None을 반환한다."""
+def _write_local_broker_fixture(
+    monkeypatch,
+    tmp_path: Path,
+    *,
+    dataset: str,
+    day_iso: str,
+    symbols: list[str],
+) -> None:
     import pandas as pd
 
-    from src.backfill.altdata.config import AltDataFetchConfig
     from src.daily import altdata_capture
 
-    monkeypatch.setattr(altdata_capture, "fetch_krx_daily", lambda window_end, cfg: pd.DataFrame(columns=["symbol"]))
-    cfg = AltDataFetchConfig(start=pd.Timestamp("2026-09-17"), end=pd.Timestamp("2026-09-18"), out_dir=tmp_path)
+    base = tmp_path / "research"
+    target = base / dataset / f"dt={day_iso}" / "part.parquet"
+    target.parent.mkdir(parents=True, exist_ok=True)
+    pd.DataFrame({"symbol": symbols}).to_parquet(target, index=False)
+    monkeypatch.setattr(
+        altdata_capture,
+        "research_partition_path",
+        lambda ds, iso: base / ds / f"dt={iso}" / "part.parquet",
+    )
+    monkeypatch.setattr(
+        altdata_capture,
+        "read_research_partition",
+        lambda ds, iso: pd.read_parquet(base / ds / f"dt={iso}" / "part.parquet"),
+    )
 
-    universe = altdata_capture._krx_listed_universe(pd.Timestamp("2026-09-18"), cfg)
 
-    assert universe is None
-
-
-def test_krx_listed_universe_returns_deduped_frozenset(tmp_path, monkeypatch) -> None:
+def test_krx_listed_universe_returns_none_when_all_local_sources_absent(tmp_path, monkeypatch) -> None:
+    """로컬 브로커 파티션과 price_history 모두 없으면 None을 반환한다."""
     import pandas as pd
 
     from src.backfill.altdata.config import AltDataFetchConfig
@@ -71,9 +85,30 @@ def test_krx_listed_universe_returns_deduped_frozenset(tmp_path, monkeypatch) ->
 
     monkeypatch.setattr(
         altdata_capture,
-        "fetch_krx_daily",
-        lambda window_end, cfg: pd.DataFrame({"symbol": ["005930", "000660", "005930", " "]}),
+        "research_partition_path",
+        lambda ds, iso: tmp_path / "missing" / ds / f"dt={iso}" / "part.parquet",
     )
+    monkeypatch.setattr(altdata_capture.settings, "PRICE_HISTORY_PARQUET_PATH", tmp_path / "no_panel.parquet", raising=False)
+    cfg = AltDataFetchConfig(start=pd.Timestamp("2026-09-17"), end=pd.Timestamp("2026-09-18"), out_dir=tmp_path)
+
+    assert altdata_capture._krx_listed_universe(pd.Timestamp("2026-09-18"), cfg) is None
+
+
+def test_krx_listed_universe_reads_broker_classification_partition(tmp_path, monkeypatch) -> None:
+    import pandas as pd
+
+    from src.backfill.altdata.config import AltDataFetchConfig
+    from src.daily import altdata_capture
+    from src.daily.broker_classification import BROKER_CLASSIFICATION_DATASET
+
+    _write_local_broker_fixture(
+        monkeypatch,
+        tmp_path,
+        dataset=BROKER_CLASSIFICATION_DATASET,
+        day_iso="2026-09-17",
+        symbols=["005930", "000660", "005930", " "],
+    )
+    monkeypatch.setattr(altdata_capture.settings, "PRICE_HISTORY_PARQUET_PATH", tmp_path / "no_panel.parquet", raising=False)
     cfg = AltDataFetchConfig(start=pd.Timestamp("2026-09-17"), end=pd.Timestamp("2026-09-18"), out_dir=tmp_path)
 
     universe = altdata_capture._krx_listed_universe(pd.Timestamp("2026-09-18"), cfg)
@@ -81,81 +116,106 @@ def test_krx_listed_universe_returns_deduped_frozenset(tmp_path, monkeypatch) ->
     assert universe == frozenset({"005930", "000660"})
 
 
-def test_krx_listed_universe_keeps_alphanumeric_common_stock(tmp_path, monkeypatch) -> None:
-    """숫자 코드가 고갈된 뒤 KRX가 신규 상장 전부에 부여하는 영숫자 단축코드는
-    일반 보통주이므로 유니버스에 포함한다. 탈락하는 것은 단축코드 문법 밖의
-    형태(접두사, 5/7자리, ETN 'Q' 코드)뿐이다."""
+def test_krx_listed_universe_falls_back_to_broker_panel(tmp_path, monkeypatch) -> None:
     import pandas as pd
 
     from src.backfill.altdata.config import AltDataFetchConfig
     from src.daily import altdata_capture
+    from src.daily.broker_panel import BROKER_PANEL_DATASET
 
-    monkeypatch.setattr(
-        altdata_capture,
-        "fetch_krx_daily",
-        lambda window_end, cfg: pd.DataFrame({"symbol": ["005930", "0013V0", "A005930", "12345", "Q500001"]}),
+    _write_local_broker_fixture(
+        monkeypatch,
+        tmp_path,
+        dataset=BROKER_PANEL_DATASET,
+        day_iso="2026-09-18",
+        symbols=["005930", "035420"],
     )
+    monkeypatch.setattr(altdata_capture.settings, "PRICE_HISTORY_PARQUET_PATH", tmp_path / "no_panel.parquet", raising=False)
     cfg = AltDataFetchConfig(start=pd.Timestamp("2026-09-17"), end=pd.Timestamp("2026-09-18"), out_dir=tmp_path)
 
-    universe = altdata_capture._krx_listed_universe(pd.Timestamp("2026-09-18"), cfg)
-
-    assert universe == frozenset({"005930", "0013V0"})
+    assert altdata_capture._krx_listed_universe(pd.Timestamp("2026-09-18"), cfg) == frozenset({"005930", "035420"})
 
 
-def test_krx_listed_universe_walks_back_past_publication_lag(tmp_path, monkeypatch) -> None:
-    """실측 회귀: KRX 일별 API가 당일 데이터를 아직 발행하지 않아(2026-09-18 저녁
-    시각에도 0행) window_end 그대로 조회하면 항상 빈 유니버스가 됐다. 발행된
-    가장 최근 날짜까지 거슬러 올라가 조회한다."""
+def test_krx_listed_universe_filters_non_short_codes(tmp_path, monkeypatch) -> None:
     import pandas as pd
 
     from src.backfill.altdata.config import AltDataFetchConfig
     from src.daily import altdata_capture
+    from src.daily.broker_classification import BROKER_CLASSIFICATION_DATASET
 
-    seen_dates: list[pd.Timestamp] = []
-
-    def _fake_fetch(window_end, cfg):
-        seen_dates.append(window_end)
-        if window_end == pd.Timestamp("2026-09-18"):
-            return pd.DataFrame(columns=["symbol"])
-        return pd.DataFrame({"symbol": ["005930"]})
-
-    monkeypatch.setattr(altdata_capture, "fetch_krx_daily", _fake_fetch)
+    _write_local_broker_fixture(
+        monkeypatch,
+        tmp_path,
+        dataset=BROKER_CLASSIFICATION_DATASET,
+        day_iso="2026-09-18",
+        symbols=["005930", "0013V0", "A005930", "12345", "Q500001"],
+    )
+    monkeypatch.setattr(altdata_capture.settings, "PRICE_HISTORY_PARQUET_PATH", tmp_path / "no_panel.parquet", raising=False)
     cfg = AltDataFetchConfig(start=pd.Timestamp("2026-09-17"), end=pd.Timestamp("2026-09-18"), out_dir=tmp_path)
 
-    universe = altdata_capture._krx_listed_universe(pd.Timestamp("2026-09-18"), cfg)
-
-    assert universe == frozenset({"005930"})
-    assert seen_dates == [pd.Timestamp("2026-09-18"), pd.Timestamp("2026-09-17")]
+    assert altdata_capture._krx_listed_universe(pd.Timestamp("2026-09-18"), cfg) == frozenset({"005930", "0013V0"})
 
 
-def test_krx_listed_universe_gives_up_after_lookback_exhausted(tmp_path, monkeypatch) -> None:
+def test_krx_listed_universe_walks_back_past_missing_day(tmp_path, monkeypatch) -> None:
     import pandas as pd
 
     from src.backfill.altdata.config import AltDataFetchConfig
     from src.daily import altdata_capture
+    from src.daily.broker_classification import BROKER_CLASSIFICATION_DATASET
 
-    calls: list[pd.Timestamp] = []
-
-    def _always_empty(window_end, cfg):
-        calls.append(window_end)
-        return pd.DataFrame(columns=["symbol"])
-
-    monkeypatch.setattr(altdata_capture, "fetch_krx_daily", _always_empty)
+    _write_local_broker_fixture(
+        monkeypatch,
+        tmp_path,
+        dataset=BROKER_CLASSIFICATION_DATASET,
+        day_iso="2026-09-16",
+        symbols=["005930"],
+    )
+    monkeypatch.setattr(altdata_capture.settings, "PRICE_HISTORY_PARQUET_PATH", tmp_path / "no_panel.parquet", raising=False)
     cfg = AltDataFetchConfig(start=pd.Timestamp("2026-09-17"), end=pd.Timestamp("2026-09-18"), out_dir=tmp_path)
 
-    universe = altdata_capture._krx_listed_universe(pd.Timestamp("2026-09-18"), cfg)
-
-    assert universe is None
-    assert len(calls) == altdata_capture._UNIVERSE_LOOKBACK_DAYS
+    assert altdata_capture._krx_listed_universe(pd.Timestamp("2026-09-18"), cfg) == frozenset({"005930"})
 
 
-def test_run_altdata_capture_fills_declared_universe_from_krx_when_absent(tmp_path, monkeypatch) -> None:
-    """실측 회귀: universe_symbols 미설정 시 shorting/credit_balance/program_trade_daily
-    3개 종목별 패널이 늘 스킵돼 manifest가 영구히 COMPLETE 못 되던 문제(2026-09-19 실측)."""
+def test_krx_listed_universe_falls_back_to_price_history_and_skips_empty_broker(tmp_path, monkeypatch) -> None:
+    """빈 브로커 파티션은 건너뛰고 브로커 파티션이 전무하면 로컬 price_history 최신일로 폴백한다."""
     import pandas as pd
 
     from src.backfill.altdata.config import AltDataFetchConfig
     from src.daily import altdata_capture
+    from src.daily.broker_classification import BROKER_CLASSIFICATION_DATASET
+
+    _write_local_broker_fixture(
+        monkeypatch,
+        tmp_path,
+        dataset=BROKER_CLASSIFICATION_DATASET,
+        day_iso="2026-09-18",
+        symbols=[],
+    )
+    panel = tmp_path / "price_history.parquet"
+    pd.DataFrame(
+        {
+            "date": [pd.Timestamp("2026-09-16"), pd.Timestamp("2026-09-17"), pd.Timestamp("2026-09-17")],
+            "symbol": ["999999", "005930", "A005930"],
+        }
+    ).to_parquet(panel, index=False)
+    monkeypatch.setattr(altdata_capture.settings, "PRICE_HISTORY_PARQUET_PATH", panel, raising=False)
+    cfg = AltDataFetchConfig(start=pd.Timestamp("2026-09-17"), end=pd.Timestamp("2026-09-18"), out_dir=tmp_path)
+
+    assert altdata_capture._krx_listed_universe(pd.Timestamp("2026-09-18"), cfg) == frozenset({"005930"})
+
+    # Empty price_history also yields None
+    pd.DataFrame({"date": pd.Series([], dtype="datetime64[ns]"), "symbol": pd.Series([], dtype="str")}).to_parquet(
+        panel, index=False
+    )
+    assert altdata_capture._krx_listed_universe(pd.Timestamp("2026-09-18"), cfg) is None
+
+
+def test_run_altdata_capture_fills_declared_universe_from_local_broker_when_absent(tmp_path, monkeypatch) -> None:
+    import pandas as pd
+
+    from src.backfill.altdata.config import AltDataFetchConfig
+    from src.daily import altdata_capture
+    from src.daily.broker_classification import BROKER_CLASSIFICATION_DATASET
     from src.data.capture_contracts import CaptureStatus
 
     captured: dict[str, Any] = {}
@@ -179,10 +239,12 @@ def test_run_altdata_capture_fills_declared_universe_from_krx_when_absent(tmp_pa
             return [_Manifest(captured["run_id"])]
 
     monkeypatch.setattr(altdata_capture, "run_altdata_backfill", _fake_backfill)
-    monkeypatch.setattr(
-        altdata_capture,
-        "fetch_krx_daily",
-        lambda window_end, cfg: pd.DataFrame({"symbol": ["005930", "000660"]}),
+    _write_local_broker_fixture(
+        monkeypatch,
+        tmp_path,
+        dataset=BROKER_CLASSIFICATION_DATASET,
+        day_iso="2026-09-18",
+        symbols=["005930", "000660"],
     )
 
     profile = _profile(tmp_path, COLLECTION_ALTDATA_LOOKBACK_DAYS=2)
@@ -196,7 +258,7 @@ def test_run_altdata_capture_fills_declared_universe_from_krx_when_absent(tmp_pa
 
 
 def test_run_altdata_capture_preserves_explicit_universe(tmp_path, monkeypatch) -> None:
-    """이미 명시적으로 설정된 universe_symbols는 KRX 재조회로 덮어쓰지 않는다."""
+    """이미 명시적으로 설정된 universe_symbols는 로컬 재조회로 덮어쓰지 않는다."""
     import pandas as pd
 
     from src.backfill.altdata.config import AltDataFetchConfig
@@ -210,8 +272,8 @@ def test_run_altdata_capture_preserves_explicit_universe(tmp_path, monkeypatch) 
         captured["run_id"] = run_id
         return {"capture": "ok"}
 
-    def _boom(window_end, cfg):
-        raise AssertionError("fetch_krx_daily must not be called when universe already declared")
+    def _boom(ds, iso):
+        raise AssertionError("research_partition_path must not be called when universe already declared")
 
     class _Context:
         def __init__(self, run_id: str) -> None:
@@ -227,7 +289,7 @@ def test_run_altdata_capture_preserves_explicit_universe(tmp_path, monkeypatch) 
             return [_Manifest(captured["run_id"])]
 
     monkeypatch.setattr(altdata_capture, "run_altdata_backfill", _fake_backfill)
-    monkeypatch.setattr(altdata_capture, "fetch_krx_daily", _boom)
+    monkeypatch.setattr(altdata_capture, "research_partition_path", _boom)
 
     profile = _profile(tmp_path, COLLECTION_ALTDATA_LOOKBACK_DAYS=2)
     window_start, window_end = altdata_capture._rolling_bounds(pd.Timestamp("2026-09-18").date(), 2)
@@ -644,11 +706,15 @@ def test_run_altdata_capture_universe_includes_new_listings(tmp_path, monkeypatc
         def read_manifests(self, date_str: str) -> list[Any]:
             return [_Manifest(captured["run_id"])]
 
+    from src.daily.broker_classification import BROKER_CLASSIFICATION_DATASET
+
     monkeypatch.setattr(altdata_capture, "run_altdata_backfill", _fake_backfill)
-    monkeypatch.setattr(
-        altdata_capture,
-        "fetch_krx_daily",
-        lambda window_end, cfg: pd.DataFrame({"symbol": ["005930", "0009K0"]}),
+    _write_local_broker_fixture(
+        monkeypatch,
+        tmp_path,
+        dataset=BROKER_CLASSIFICATION_DATASET,
+        day_iso="2026-09-18",
+        symbols=["005930", "0009K0"],
     )
 
     profile = _profile(tmp_path, COLLECTION_ALTDATA_LOOKBACK_DAYS=2)

@@ -1326,7 +1326,7 @@ def test_resolve_prev_trading_day_kis_falls_back_to_krx_when_kis_oracle_fails(mo
     assert prev == pd.Timestamp("2026-09-11")
     assert krx_asked == [pd.Timestamp("2026-09-11")]
     assert "stage=prev_trading_day" in caplog.text
-    assert "fallback=krx" in caplog.text
+    assert "fallback=override" in caplog.text
 
 
 def test_resolve_prev_trading_day_kis_fails_closed_when_both_oracles_fail_or_no_day(monkeypatch) -> None:
@@ -1663,12 +1663,11 @@ def test_fetch_all_stock_data_requotes_and_emits_no_carriage_return_off_tty(monk
     assert "stage=realtime_quote_batch n_rows=2 n_quote_failed=0" in caplog.text
 
 
-def test_resolve_prev_trading_day_kis_uses_default_krx_oracle_on_kis_failure(monkeypatch) -> None:
-    # Diff-coverage supplement: contract-mandated default-oracle branch
-    # (`if oracle is None: from ... import is_krx_trading_day`) has no skeleton.
+def test_resolve_prev_trading_day_kis_fails_closed_without_krx_override(monkeypatch) -> None:
     import asyncio
 
     import pandas as pd
+    import pytest
 
     import src.data.trading_calendar as trading_calendar
     from src.daily import collect
@@ -1676,15 +1675,27 @@ def test_resolve_prev_trading_day_kis_uses_default_krx_oracle_on_kis_failure(mon
     async def _kis_down(_client, _session, _date):
         raise RuntimeError("KIS trading-day oracle failed rt_cd=9")
 
-    _shared_oracle = _kis_down
-    monkeypatch.setattr(collect, "is_kis_trading_day", _shared_oracle)
-    monkeypatch.setattr("src.data.trading_calendar.is_kis_trading_day", _shared_oracle)
-    monkeypatch.setattr(trading_calendar, "is_krx_trading_day", lambda _date: True)
+    called = {"krx": False}
 
-    # When: krx_is_trading_day 미지정
-    prev = asyncio.run(collect.resolve_prev_trading_day_kis(object(), object(), pd.Timestamp("2026-09-14")))
+    def _boom(_date):
+        called["krx"] = True
+        return True
 
-    # Then: 기본 KRX 오라클로 9/11 확정
+    monkeypatch.setattr(collect, "is_kis_trading_day", _kis_down)
+    monkeypatch.setattr("src.data.trading_calendar.is_kis_trading_day", _kis_down)
+    monkeypatch.setattr(trading_calendar, "is_krx_trading_day", _boom)
+
+    # When: krx_is_trading_day 미지정이면 KRX로 폴백하지 않고 fail-closed
+    with pytest.raises(RuntimeError, match="KIS trading-day oracle failed"):
+        asyncio.run(collect.resolve_prev_trading_day_kis(object(), object(), pd.Timestamp("2026-09-14")))
+    assert called["krx"] is False
+
+    # And: 명시 override를 전달하면 테스트 훅으로 동작한다
+    prev = asyncio.run(
+        collect.resolve_prev_trading_day_kis(
+            object(), object(), pd.Timestamp("2026-09-14"), krx_is_trading_day=lambda _date: True
+        )
+    )
     assert prev == pd.Timestamp("2026-09-11")
 
 

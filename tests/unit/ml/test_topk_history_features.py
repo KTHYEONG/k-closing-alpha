@@ -317,15 +317,16 @@ def test_load_serving_price_history_reads_pit_window_and_fails_closed(tmp_path) 
     with pytest.raises(FileNotFoundError):
         load_serving_price_history(decision, path=tmp_path / "missing.parquet", is_trading_day=lambda _d: True)
     # Re-save fresh panel to test default is_trading_day (line 286) with a mid-year date.
-    # 기본 오라클(is_krx_trading_day)은 실 네트워크/자격증명이 필요하므로, '배선이
-    # trading_calendar.is_krx_trading_day 를 가져다 쓰는지'만 결정적으로 검증한다.
+    # 기본 오라클(is_kis_trading_day_sync)은 실 네트워크/자격증명이 필요하므로, '배선이
+    # trading_calendar.is_kis_trading_day_sync 를 가져다 쓰는지'만 결정적으로 검증한다.
     import unittest.mock
 
     mid_decision = pd.Timestamp("2025-06-16")  # Monday
     panel.to_parquet(path)
-    with unittest.mock.patch("src.data.trading_calendar.is_krx_trading_day", return_value=True):
+    with unittest.mock.patch("src.data.trading_calendar.is_kis_trading_day_sync", return_value=True) as mock_oracle:
         out_default = load_serving_price_history(mid_decision, path=path)
     assert not out_default.empty
+    assert mock_oracle.called
 
 
 
