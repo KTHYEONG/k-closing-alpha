@@ -376,7 +376,7 @@ def test_run_altdata_capture_refreshes_declared_window(monkeypatch, tmp_path) ->
     profile = _capture_profile()
     store = CaptureStore(tmp_path / "capture")
     cfg = _capture_cfg(tmp_path, trading_day)
-    monkeypatch.setattr(cap, "fetch_krx_daily", lambda window_end, cfg_: pd.DataFrame(columns=["symbol"]))
+    monkeypatch.setattr(cap, "_krx_listed_universe", lambda window_end, cfg_: None)
     seen: dict = {}
 
     def _fake_backfill(cfg_, *, capture_store=None, run_id=None, reobserve=False):
@@ -431,7 +431,7 @@ def test_run_altdata_capture_rejects_mismatched_bounds(monkeypatch, tmp_path) ->
     trading_day = __import__("datetime").date(2026, 9, 10)
     store = CaptureStore(tmp_path / "capture")
     cfg = _capture_cfg(tmp_path, trading_day)
-    monkeypatch.setattr(cap, "fetch_krx_daily", lambda window_end, cfg_: __import__("pandas").DataFrame(columns=["symbol"]))
+    monkeypatch.setattr(cap, "_krx_listed_universe", lambda window_end, cfg_: None)
     with pytest.raises(ValueError, match="rolling bounds"):
         cap.run_altdata_capture(trading_day, profile=_capture_profile(), store=store, cfg=_capture_cfg(tmp_path, __import__("datetime").date(2026, 9, 9)))
     monkeypatch.setattr(cap, "run_altdata_backfill", lambda cfg_, **kw: {"panels": {}})
