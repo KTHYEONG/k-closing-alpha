@@ -377,7 +377,7 @@ def measure_ops(
     if schedules is None:
         try:
             jobs = load_job_schedules()
-        except Exception as exc:  # noqa: BLE001 - measurement must not raise
+        except Exception as exc:  # measurement must not raise
             return (MeasuredIssue(key="ops_measure_unavailable:schedules", text=f"schedules unavailable: {exc}"),)
     else:
         jobs = schedules
@@ -387,13 +387,13 @@ def measure_ops(
     if states_fn is None:
         try:
             states = read_unit_states([s.unit for s in jobs], timers={s.unit: s.timer for s in jobs})
-        except Exception as exc:  # noqa: BLE001 - one class failure must not silence others
+        except Exception as exc:  # one class failure must not silence others
             issues.append(MeasuredIssue(key="ops_measure_unavailable:units", text=f"unit states unavailable: {exc}"))
             units_ok = False
     else:
         try:
             states = dict(states_fn([s.unit for s in jobs]))
-        except Exception as exc:  # noqa: BLE001 - injected fakes raise OSError in tests
+        except Exception as exc:  # injected fakes raise OSError in tests
             issues.append(MeasuredIssue(key="ops_measure_unavailable:units", text=f"unit states unavailable: {exc}"))
             units_ok = False
 
@@ -410,7 +410,7 @@ def measure_ops(
                 verdict = evaluate_job(
                     schedule, states.get(schedule.unit), now, predecessor_running=predecessor_running
                 )
-            except Exception as exc:  # noqa: BLE001 - a single bad clock must not drop other jobs
+            except Exception as exc:  # a single bad clock must not drop other jobs
                 issues.append(
                     MeasuredIssue(key="ops_measure_unavailable:units", text=f"unit states unavailable: {exc}")
                 )
@@ -427,13 +427,13 @@ def measure_ops(
         try:
             inactive = _default_inactive_timers(declared)
             issues.extend(MeasuredIssue(key=f"timer_inactive:{name}", text=f"{name} is not active") for name in inactive)
-        except Exception as exc:  # noqa: BLE001 - measurement must not raise
+        except Exception as exc:  # measurement must not raise
             issues.append(MeasuredIssue(key="ops_measure_unavailable:timers", text=f"timers unavailable: {exc}"))
     else:
         try:
             inactive = inactive_timers_fn()
             issues.extend(MeasuredIssue(key=f"timer_inactive:{name}", text=f"{name} is not active") for name in inactive)
-        except Exception as exc:  # noqa: BLE001 - injected fakes raise OSError in tests
+        except Exception as exc:  # injected fakes raise OSError in tests
             issues.append(MeasuredIssue(key="ops_measure_unavailable:timers", text=f"timers unavailable: {exc}"))
 
     disk_callable = disk_fn if disk_fn is not None else _default_disk_usage
@@ -445,7 +445,7 @@ def measure_ops(
             issues.append(
                 MeasuredIssue(key=f"host_disk_low:{percent}", text=f"data volume free {percent}% below threshold")
             )
-    except Exception as exc:  # noqa: BLE001 - measurement must not raise
+    except Exception as exc:  # measurement must not raise
         issues.append(MeasuredIssue(key="ops_measure_unavailable:disk", text=f"disk unavailable: {exc}"))
 
     issues.sort(key=lambda issue: issue.key)

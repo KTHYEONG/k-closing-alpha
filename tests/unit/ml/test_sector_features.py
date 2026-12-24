@@ -11,7 +11,7 @@ def test_build_pit_sector_map_no_lookahead() -> None:
     dates = pd.bdate_range("2022-01-03", "2024-12-31")
     syms = [f"{i:06d}" for i in range(24)]
     frames = []
-    for _i, s in enumerate(syms):  # noqa: B007 - spec skeleton
+    for _i, s in enumerate(syms):  # spec skeleton
         base = rng.normal(0, 0.01, size=len(dates))
         px = 1000.0 * np.cumprod(1.0 + base)
         frames.append(pd.DataFrame({"date": dates, "symbol": s, "close": px}))
@@ -193,5 +193,5 @@ def test_close_morning_sector_replaces_degenerate_feature() -> None:
         assert col in xs.columns
     assert "sector_cluster_id" not in xs.columns
 
-    with pytest.raises(ValueError, match="price_history"):  # noqa: PT011 - spec skeleton expanded for ruff
+    with pytest.raises(ValueError, match="price_history"):  # spec skeleton expanded for ruff
         build_ml_dataset(raw.copy(), None, feature_set="close_morning_sector", price_history_df=None)

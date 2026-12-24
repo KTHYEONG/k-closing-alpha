@@ -635,7 +635,7 @@ def test_swap_panel_refuses_while_panel_locked(tmp_path, monkeypatch) -> None:
     rebuilt.write_bytes(b"new")
 
     lock_path = sidecar_lock_path(live)
-    holder = open(lock_path, "w")  # noqa: PTH123, SIM115 - lock held across the swap
+    holder = open(lock_path, "w")  # noqa: SIM115 - lock held across the swap
     fcntl.flock(holder, fcntl.LOCK_EX)
     try:
         with pytest.raises(io_utils.StoreLockTimeoutError):

@@ -37,7 +37,7 @@ def _write(path: Path, payload: dict) -> None:
     path.write_text(json.dumps(payload), encoding="utf-8")
 
 
-def _valid_payload(tok: str = "tok-a", gen: int = 1, expires_in: float = 3600.0) -> dict:  # noqa: S107 - test fixture label, not a secret
+def _valid_payload(tok: str = "tok-a", gen: int = 1, expires_in: float = 3600.0) -> dict:  # test fixture label, not a secret
     now = datetime(2026, 10, 1, 12, 0, 0, tzinfo=UTC)
     return {
         "schema_version": 1,

@@ -1283,7 +1283,7 @@ def prune_local_sealed_capture(
                             month_listings[month_key] = _list_remote_month_md5(
                                 rclone, config, tier, name[:7], run_fn=run_fn
                             )
-                        except Exception as exc:  # noqa: BLE001 - any listing failure keeps the whole month
+                        except Exception as exc:  # any listing failure keeps the whole month
                             logger.warning(
                                 "[SYS] stage=capture_prune status=LISTING_FAILED tier=%s month=%s error=%r",
                                 tier,
@@ -1684,7 +1684,7 @@ def run_restore_drill(
         drill_dir = capture_root / "staging" / "offsite" / f"drill-{uuid.uuid4().hex}"
         try:
             restored = restore_date(capture_root, tier, trading_date, drill_dir, run_fn=run_fn, config=config)
-        except Exception:  # noqa: BLE001 - drill failure is reported then re-raised to the unit
+        except Exception:  # drill failure is reported then re-raised to the unit
             logger.info("[SYS] stage=restore_drill tier=%s date=%s members=0 status=FAILED", tier, trading_date)
             raise
         else:
@@ -1742,7 +1742,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     today = _datetime.now(_ZoneInfo("Asia/Seoul")).date()
     try:
         run_restore_drill(capture_root, today=today)
-    except Exception:  # noqa: BLE001 - drill failure already logged per tier; unit still exits 1
+    except Exception:  # drill failure already logged per tier; unit still exits 1
         return 1
     return 1 if (report.missing or report.mismatched) else 0
 

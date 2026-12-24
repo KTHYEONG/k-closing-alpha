@@ -280,7 +280,7 @@ def load_recon_pit_selection(
         return None, False, ""
     try:
         cert = load_reconstruction_certification(cert_path)
-    except Exception as exc:  # noqa: BLE001 - any parse failure must fall back to arm 1, never stop the weekly retrain
+    except Exception as exc:  # any parse failure must fall back to arm 1, never stop the weekly retrain
         logger.warning(
             "[EVAL] stage=pit_gate status=RECON_CERTIFICATION_UNREADABLE reason=%s", type(exc).__name__
         )

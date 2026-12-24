@@ -13,7 +13,7 @@ def _now(day: str = "2026-10-05", clock: str = "12:30:00") -> datetime:
 
 
 def _seed(tmp_path: Path, *, snapshot: str = "2026-10-02", open_keys: dict, heartbeat_extra: dict | None = None):
-    from src.tools.daily_audit import load_audit_alert_state  # noqa: F401
+    from src.tools.daily_audit import load_audit_alert_state
 
     state_path = tmp_path / "alert_state.json"
     hb_path = tmp_path / "heartbeat.json"

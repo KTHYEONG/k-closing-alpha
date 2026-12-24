@@ -71,10 +71,12 @@ ignore = [
     "ARG002", # Allow unused method arguments (important for standard subclasses / interfaces)
     "ARG004", # Allow unused static method arguments
     "ARG005", # Allow unused lambda arguments
-    "RUF100", # Allow unused noqa directives (prevents errors when globally ignoring rules like E501)
 ]
 
 [tool.ruff.lint.per-file-ignores]
+# Synced byte-identical from the guards template; directives are maintained there.
+"tests/unit/test_guards_*.py" = ["RUF100"]
+"tools/guards/guards.py" = ["RUF100"]
 "tests/*" = ["S101", "S105", "S106", "E402", "N803", "N806", "N813", "N814", "ARG", "I001", "RUF059", "F841", "F401", "F811", "PT018", "RUF012"]
 "src/settings.py" = ["N802", "N803"]
 "src/config/*.py" = ["N802", "N803"]

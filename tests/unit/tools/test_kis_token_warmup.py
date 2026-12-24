@@ -220,7 +220,7 @@ def _install_warmup_client_fake(monkeypatch, kis_token_warmup, tmp_path, *, day,
                 if app_key in fail_keys:
                     raise RuntimeError("토큰 발급 실패: {'msg_cd': 'EGW00103', 'msg1': 'invalid'}")
                 stamped = day if app_key not in stale_keys else "2026-09-01"
-                path.parent.mkdir(parents=True, exist_ok=True)  # noqa: ASYNC240 - test fake cache write
+                path.parent.mkdir(parents=True, exist_ok=True)  # test fake cache write
                 path.write_text(json.dumps({  # noqa: ASYNC240 - test fake cache write
                     "access_token": "tok", "expired_at": f"{stamped}T23:59:59+09:00",
                     "app_key": app_key, "issued_at": f"{stamped}T07:05:00+09:00",
@@ -397,7 +397,7 @@ def _install_trading_client_fake(monkeypatch, kis_token_warmup, tmp_path, *, day
 
                 urls.append(binding.base_url)
                 path = Path(token_cache_path(binding.app_key, tmp_path))
-                path.parent.mkdir(parents=True, exist_ok=True)  # noqa: ASYNC240 - test fake cache write
+                path.parent.mkdir(parents=True, exist_ok=True)  # test fake cache write
                 path.write_text(json.dumps({  # noqa: ASYNC240 - test fake cache write
                     "access_token": "tok", "expired_at": f"{day}T23:59:59+09:00",
                     "app_key": binding.app_key, "issued_at": f"{day}T07:05:00+09:00",
@@ -539,7 +539,7 @@ def test_warmup_stale_trading_cache_joins_failure_list(monkeypatch, tmp_path) ->
         class _FakeApi:
             async def issue_daily_token(self, session):
                 path = Path(token_cache_path(binding.app_key, tmp_path))
-                path.parent.mkdir(parents=True, exist_ok=True)  # noqa: ASYNC240 - test fake cache write
+                path.parent.mkdir(parents=True, exist_ok=True)  # test fake cache write
                 path.write_text(json.dumps({  # noqa: ASYNC240 - test fake cache write
                     "access_token": "tok", "expired_at": "2026-09-01T23:59:59+09:00",
                     "app_key": binding.app_key, "issued_at": "2026-09-01T07:05:00+09:00",

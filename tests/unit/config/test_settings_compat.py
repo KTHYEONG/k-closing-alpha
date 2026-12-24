@@ -36,7 +36,7 @@ def test_kis_config_from_env(tmp_path: Path, monkeypatch) -> None:
     monkeypatch.setenv("KIS_APP_SECRET", "test_secret")
     settings = Settings(_env_file=None)
     assert settings.KIS_API_CONFIG["app_key"] == "test_key"
-    assert settings.KIS_API_CONFIG["app_secret"] == "test_secret"  # noqa: S105
+    assert settings.KIS_API_CONFIG["app_secret"] == "test_secret"
 
 
 def test_module_level_backward_compat_reexports() -> None:

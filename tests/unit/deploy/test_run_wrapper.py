@@ -220,7 +220,7 @@ def test_no_unit_uses_print_argv() -> None:
 
 
 def test_wrapper_is_executable_in_git() -> None:
-    proc = subprocess.run(  # noqa: S603
+    proc = subprocess.run(
         ["git", "ls-files", "-s", "deploy/host/kca-run"],  # noqa: S607
         capture_output=True,
         text=True,

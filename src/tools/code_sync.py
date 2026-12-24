@@ -84,7 +84,7 @@ def _git(args: list[str], cwd: str) -> str:
 
 def _uv_sync(repo_dir: str) -> None:
     """Refresh the venv from the freshly checked-out lockfile."""
-    subprocess.run([_resolve_uv_bin(), "sync"], cwd=repo_dir, check=True, capture_output=True, text=True, timeout=UV_SYNC_TIMEOUT_SEC)  # noqa: S603, S607
+    subprocess.run([_resolve_uv_bin(), "sync"], cwd=repo_dir, check=True, capture_output=True, text=True, timeout=UV_SYNC_TIMEOUT_SEC)  # noqa: S603
 
 
 def _default_kca_run_lib_dir() -> Path:

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from src.execution.cost_model import ROUND_TRIP_COST_RATIO  # noqa: F401  # single-source re-export
+from src.execution.cost_model import ROUND_TRIP_COST_RATIO  # single-source re-export
 
 # 왕복 거래 비용 = 평탄 법정비용 + 평탄 스프레드 + 왕복 수수료로 cost_model이 단일 소유한다.
 

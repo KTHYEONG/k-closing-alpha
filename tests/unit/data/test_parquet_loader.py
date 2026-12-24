@@ -83,7 +83,7 @@ def _hold_archive_sidecar(monkeypatch: pytest.MonkeyPatch):
     def _guard():
         lock_path = sidecar_lock_path(settings.HISTORY_PARQUET_PATH)
         lock_path.parent.mkdir(parents=True, exist_ok=True)
-        holder = open(lock_path, "w")  # noqa: PTH123, SIM115 - lock held across the block
+        holder = open(lock_path, "w")  # noqa: SIM115 - lock held across the block
         try:
             fcntl.flock(holder, fcntl.LOCK_EX)
             yield
@@ -114,7 +114,7 @@ def test_interleaved_upserts_both_survive(tmp_parquet_dir: Path, monkeypatch: py
             def _run_b() -> None:
                 try:
                     upsert_condition_parquet(df_b)
-                except BaseException as exc:  # noqa: BLE001 - surfaced to the main thread
+                except BaseException as exc:  # surfaced to the main thread
                     state["error"] = exc
 
             worker = threading.Thread(target=_run_b)

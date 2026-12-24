@@ -13,7 +13,7 @@ from zoneinfo import ZoneInfo
 
 import pandas as pd
 
-from src import settings as settings  # noqa: F401 - test seam: tests patch finalize_close.settings
+from src import settings as settings  # test seam: tests patch finalize_close.settings
 from src.api.kis.client import KisApiClient, kis_decision_shard_client_kwargs
 from src.config.market_session import (
     CLOSING_AUCTION_CONFIRM_EARLIEST_HHMMSS,

@@ -1674,7 +1674,7 @@ def _hold_predict_sidecar(target, monkeypatch) -> object:
     def _guard():
         lock_path = sidecar_lock_path(target)
         lock_path.parent.mkdir(parents=True, exist_ok=True)
-        holder = open(lock_path, "w")  # noqa: PTH123, SIM115 - lock held across the block
+        holder = open(lock_path, "w")  # noqa: SIM115 - lock held across the block
         try:
             fcntl.flock(holder, fcntl.LOCK_EX)
             yield
@@ -1725,7 +1725,7 @@ def _interleaved_persist(monkeypatch, persist_fn, run_b, wrap_attr: str) -> dict
             def _run() -> None:
                 try:
                     run_b()
-                except BaseException as exc:  # noqa: BLE001 - surfaced to the main thread
+                except BaseException as exc:  # surfaced to the main thread
                     state["error"] = exc
 
             worker = threading.Thread(target=_run)

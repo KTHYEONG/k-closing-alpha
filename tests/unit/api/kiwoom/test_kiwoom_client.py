@@ -1862,10 +1862,10 @@ def test_kiwoom_post_tr_unconvertible_headers_become_empty() -> None:
     body = {"return_code": 0, "return_msg": "OK"}
 
     class _BadHeaders:
-        def items(self):  # noqa: ANN204 - presence of the attribute is the fixture
+        def items(self):  # presence of the attribute is the fixture
             return [("a", "1")]
 
-        def __iter__(self):  # noqa: ANN204 - dict() must raise TypeError here
+        def __iter__(self):  # dict() must raise TypeError here
             raise TypeError("not iterable")
 
     class _Resp:

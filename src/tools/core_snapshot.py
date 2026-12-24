@@ -166,7 +166,7 @@ def _read_max_date(abs_path: Path) -> str:
         try:
             values = pd.read_parquet(abs_path, columns=[column])[column]
             return str(pd.Timestamp(values.max()).date().isoformat())
-        except Exception as exc:  # noqa: BLE001 - try next candidate date column
+        except Exception as exc:  # try next candidate date column
             logger.debug("[SYS] stage=core_snapshot date_column=%s skipped: %s", column, exc)
             continue
     return ""

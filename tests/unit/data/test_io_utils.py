@@ -449,7 +449,7 @@ def _hold_sidecar(target: Path):
     def _guard():
         lock_path = sidecar_lock_path(target)
         lock_path.parent.mkdir(parents=True, exist_ok=True)
-        holder = open(lock_path, "w")  # noqa: PTH123, SIM115 - lock held across the block
+        holder = open(lock_path, "w")  # noqa: SIM115 - lock held across the block
         try:
             fcntl.flock(holder, fcntl.LOCK_EX)
             yield

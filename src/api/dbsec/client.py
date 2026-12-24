@@ -45,7 +45,7 @@ DB_MULTIPRICE_BATCH_MAX: int = 50
 _OAUTH_PATH = "/oauth2/token"
 
 
-class DbsecTokenThrottled(TokenIssueThrottled):  # noqa: N818 - spec-mandated protocol name
+class DbsecTokenThrottled(TokenIssueThrottled):  # spec-mandated protocol name
     """DB token issuance refused by the 61 s host guard or vendor IGW00201."""
 
 

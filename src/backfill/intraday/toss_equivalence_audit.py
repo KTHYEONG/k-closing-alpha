@@ -345,7 +345,7 @@ def _report_payload(report: EquivalenceReport) -> dict[str, Any]:
     }
 
 
-async def _run_with_session(  # noqa: PLR0913
+async def _run_with_session(
     *,
     samples: Sequence[tuple[str, str]],
     client: Any,

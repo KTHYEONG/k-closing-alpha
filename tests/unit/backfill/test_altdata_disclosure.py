@@ -26,7 +26,7 @@ def test_aggregate_rows_categorizes_and_flags_material() -> None:
 def test_collect_disclosures_uses_pblntf_ty_and_flushes_per_window(monkeypatch) -> None:
     calls: list[tuple[str, str, str]] = []
 
-    def _fake_window(cfg, pblntf_ty, start_ymd, end_ymd, corp_to_stock, *, on_page=None, page_offset=0):  # noqa: ANN001, ANN202
+    def _fake_window(cfg, pblntf_ty, start_ymd, end_ymd, corp_to_stock, *, on_page=None, page_offset=0):
         calls.append((pblntf_ty, start_ymd, end_ymd))
         return [{"stock_code": "005930", "report_nm": "유상증자결정", "rcept_dt": f"{start_ymd}"}]
 
@@ -50,7 +50,7 @@ def test_collect_disclosures_uses_pblntf_ty_and_flushes_per_window(monkeypatch) 
 def test_collect_disclosures_skips_fully_covered_windows(monkeypatch) -> None:
     fetched_windows: list[str] = []
 
-    def _fake_window(cfg, pblntf_ty, start_ymd, end_ymd, corp_to_stock, *, on_page=None, page_offset=0):  # noqa: ANN001, ANN202
+    def _fake_window(cfg, pblntf_ty, start_ymd, end_ymd, corp_to_stock, *, on_page=None, page_offset=0):
         fetched_windows.append(start_ymd)
         return []
 
@@ -337,7 +337,7 @@ def test_collect_disclosures_two_types_do_not_collide_in_capture_store(monkeypat
     run_id = f"disclosure-{uuid.uuid4().hex[:8]}"
     refs = []
 
-    def _on_page(payload, meta, started, received, page_index, attempt_index):  # noqa: ANN001
+    def _on_page(payload, meta, started, received, page_index, attempt_index):
         refs.append(
             store.append_response(
                 CapturedResponse(

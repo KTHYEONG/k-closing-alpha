@@ -369,7 +369,7 @@ def test_seal_refuses_concurrent_run(tmp_path: Path, monkeypatch) -> None:
     _write_member(tmp_path, _raw_rel(day, "kis", "PRICE", "price", "run-1", "a.json.gz"), b"data")
     lock_path = tmp_path / "offsite" / ".seal.lock"
     lock_path.parent.mkdir(parents=True, exist_ok=True)
-    holder = open(lock_path, "w")  # noqa: PTH123, SIM115 - lock held across seal call
+    holder = open(lock_path, "w")  # noqa: SIM115 - lock held across seal call
     fcntl.flock(holder, fcntl.LOCK_EX)
     try:
         run_fn, calls = _make_fake(tmp_path / "remote", "gdrive:test")
@@ -2697,7 +2697,7 @@ def _hold_seal_lock(root: Path):
     def _guard():
         lock_path = root / "offsite" / ".seal.lock"
         lock_path.parent.mkdir(parents=True, exist_ok=True)
-        holder = open(lock_path, "w")  # noqa: PTH123, SIM115 - lock held across the block
+        holder = open(lock_path, "w")  # noqa: SIM115 - lock held across the block
         try:
             fcntl.flock(holder, fcntl.LOCK_EX)
             yield

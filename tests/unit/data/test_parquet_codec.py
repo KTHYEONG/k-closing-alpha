@@ -39,7 +39,7 @@ def test_downcast_price_history_frame_preserves_values_across_dtype_change() -> 
     assert str(out["symbol"].dtype) == "category"
     assert str(out["volume"].dtype) in ("int64", "Int64")
     assert str(out["market_cap_100m"].dtype) == "float32"
-    for orig, new in zip(df["market_cap_100m"].sort_values(), out["market_cap_100m"].astype("float64").sort_values(), strict=True):  # noqa: B905 - skeleton fidelity
+    for orig, new in zip(df["market_cap_100m"].sort_values(), out["market_cap_100m"].astype("float64").sort_values(), strict=True):  # skeleton fidelity
         assert abs(orig - new) / max(abs(orig), 1e-9) < 1e-4
     assert out["symbol"].astype(str).is_monotonic_increasing
 
