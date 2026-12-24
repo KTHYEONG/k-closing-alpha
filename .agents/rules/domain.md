@@ -6,7 +6,7 @@ paths:
 ---
 # Quantitative Engineering Core Directives
 
-> **Financial correctness, temporal causality, and execution realism without phantom alpha; maximize net risk-adjusted growth $g = \mathbb{E}[\ln(1 + r_{\text{net}})]$ within five pillars.**
+> **Financial correctness, temporal causality, and execution realism; no phantom alpha.**
 
 ## 1. Temporal Causality
 - **Point-in-Time Availability:** Every signal, feature, universe selection, and portfolio decision at $T$ uses only data observable at or before $T$.
@@ -32,3 +32,6 @@ paths:
 - **Conservation Law:** Ledgers (cash, asset units, fees, taxes) reconcile exactly in integer base units (KRW/cents) or `Decimal`; float valuations use `rtol`/`atol` (`pytest.approx`), never exact equality.
 - **Deterministic Fail-Closed:** On unrecoverable data anomalies or feed disruption, never substitute arbitrary defaults; abort to `NO_TRADE`, preserve capital, and prevent catastrophic ruin.
 - **Non-Gaussian Survival:** Never assume Gaussian returns; survive fat-tailed drawdowns, liquidity freezes, and regime shifts.
+
+## Speed Never Trades Away Correctness
+- Never fake performance by truncating date ranges, universe constituents, or precision.
