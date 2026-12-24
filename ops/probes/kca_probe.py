@@ -60,6 +60,11 @@ def jr(units, since, until=None, pat=None, fmt="cat"):
         cmd += ["--until", until.astimezone(UTC).strftime("%F %T UTC")]
     lines = sh(cmd).splitlines()
     return [l for l in lines if pat is None or re.search(pat, l)]
+def warmup_slots(text):
+    """(ready, reused, failed) KIS slots by last log state; issued=False is a same-day cache hit (krx may issue a shared key first)."""
+    last = dict(re.findall(r"slot=(\w+) key_id=\w+ (issued=True|issued=False|status=FAILED)", text))
+    failed = sorted(s for s, v in last.items() if v == "status=FAILED")
+    return sorted(set(last) - set(failed)), sorted(s for s, v in last.items() if v == "issued=False"), failed
 def outcomes(d):
     p, last = ROOT / f"logs/events/{d:%Y-%m}/{d}.jsonl", {}
     if p.exists():
@@ -473,10 +478,10 @@ if W == "M":
             out("R05", "SKIP(not_due)")
             return
         w = " ".join(jr("kis-token-warmup", at(TODAY, "07:04:00"), pat=r"stage=kis_token_warmup|non_trading_day"))
-        slots = sorted(set(re.findall(r"slot=(\w+) key_id=\w+ issued=True", w)))
+        slots, reused, failed = warmup_slots(w)
         rot = jr("kiwoom-token-rotate", at(TODAY, "07:09:00"), pat=r"status=(ROTATED|UNCHANGED)")
         skipped = "non_trading_day" in w
-        out("R05", lv(not skipped and (len(slots) < 7 or not rot)), kis_slots=len(slots), slots=slots or "-", kiwoom=bool(rot), closed_skip=skipped)
+        out("R05", lv(not skipped and (len(slots) < 7 or bool(failed) or not rot)), kis_slots=len(slots), slots=slots or "-", reused=reused or "-", failed=failed or "-", kiwoom=bool(rot), closed_skip=skipped)
     c_decision(D)
     if shifted(D):  # a KRX-shifted D has no cohort, archive or 1m/tick partitions by design (collect/archive_intraday skip it)
         for _cid in ("C03", "C04", "C05", "C11", "Q08"):

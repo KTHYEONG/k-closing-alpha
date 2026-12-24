@@ -5,6 +5,7 @@ import re
 import subprocess
 import sys
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -147,3 +148,25 @@ def test_a03_recovered_unit_does_not_warn() -> None:
     assert "'Result', '--value'" in body
     assert "lv(bool(unalerted), bool(open_failed))" in body
     assert "recovered=recovered or '-'" in body
+
+
+@pytest.mark.parametrize(
+    ("states", "expected"),
+    [
+        # 2026-12-24: krx issued the shared PRIMARY token at 07:00, so the 07:05 warmup reused it.
+        (["issued=False"], (["DATA_1", "PRIMARY"], ["PRIMARY"], [])),
+        # The cache-date check fails after the issued= line was already logged.
+        (["issued=True", "status=FAILED reason=x"], (["DATA_1"], [], ["PRIMARY"])),
+        (["status=FAILED reason=x", "issued=True"], (["DATA_1", "PRIMARY"], [], [])),
+    ],
+)
+def test_r05_counts_reused_tokens_and_last_slot_state(
+    states: list[str], expected: tuple[list[str], list[str], list[str]]
+) -> None:
+    tree = ast.parse(PROBE.read_text(encoding="utf-8"))
+    func = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "warmup_slots")
+    namespace: dict[str, Any] = {"re": re}
+    exec(compile(ast.Module(body=[func], type_ignores=[]), str(PROBE), "exec"), namespace)  # noqa: S102 - repo code
+    lines = ["stage=kis_token_warmup slot=DATA_1 key_id=c996 issued=True"]
+    lines += [f"stage=kis_token_warmup slot=PRIMARY key_id=e0dc {state}" for state in states]
+    assert namespace["warmup_slots"](" ".join(lines)) == expected
